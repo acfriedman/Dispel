@@ -2,6 +2,9 @@
 name = "dispel"
 version = "0.1.0"
 description = "Flags references in Markdown that a reader cannot follow without the writer's context."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "spacy>=3.8,<3.9",
@@ -21,3 +24,12 @@ allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 only-include = ["dispel.py"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-xdist>=3.9.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

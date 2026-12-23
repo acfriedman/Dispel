@@ -10,6 +10,7 @@ A folder means the Markdown files git tracks in that folder.
 
 import argparse
 import json
+import os
 import random
 import re
 import subprocess
@@ -23,7 +24,7 @@ import spacy
 from markdown_it import MarkdownIt
 
 HERE = Path(__file__).parent
-SHEET = HERE / "marks.md"
+SHEET = Path("marks.md")  # in the folder `dispel` runs from
 GLOSSARY = HERE / "glossary.txt"
 
 RULES = {
@@ -107,6 +108,7 @@ def inline_text(token):
 PRONOUNS = {"it": "Sing", "its": "Sing", "itself": "Sing",
             "they": "Plur", "them": "Plur", "their": "Plur", "themselves": "Plur"}
 DEMONSTRATIVES = {"this", "that", "these", "those"}
+DURATIONS = {"second", "minute", "hour", "day", "week", "month", "year", "moment", "while", "time", "effort"}
 CONTEXT_WORDS = {"earlier", "previous", "original", "prior", "old", "former", "latter", "initial"}
 # Nouns that point at the document, at time, or at a part of something just named.
 SELF_EVIDENT = {"way", "time", "end", "start", "beginning", "rest", "point", "case", "reason", "day",
@@ -184,11 +186,24 @@ def is_pleonastic(token):
         return False
     if token.dep_ == "expl":
         return True
+    if token.dep_ not in ("nsubj", "nsubjpass"):
+        return False
     verb = token.head
-    clauses = [c for c in verb.subtree if c.dep_ in ("ccomp", "csubj", "xcomp", "advcl", "acl") and c.i > verb.i]
-    if verb.lemma_ in ("be", "seem", "take", "matter", "help", "make", "look") and clauses:
-        return token.dep_ in ("nsubj", "nsubjpass")
+    objects = {c.lemma_.lower() for c in verb.children if c.dep_ in ("dobj", "npadvmod")}
+    if verb.lemma_ == "make":  # `it makes sense to`, but not `it makes startup slow`
+        return "sense" in objects
+    if verb.lemma_ == "take":  # `it takes a minute to`, but not `it takes a list to sort`
+        return bool(objects & DURATIONS)
+    if verb.lemma_ == "help":  # `it helps to`, but not `it helps when`
+        return any(is_infinitive(c) for c in verb.children)
+    if verb.lemma_ in ("be", "seem", "appear", "look", "matter", "turn"):
+        near = [c for c in verb.children] + [g for c in verb.children if c.dep_ == "acomp" for g in c.children]
+        return any(c.i > verb.i and (c.dep_ in ("ccomp", "csubj") or is_infinitive(c)) for c in near)
     return False
+
+
+def is_infinitive(token):
+    return any(c.tag_ == "TO" and c.dep_ == "aux" for c in token.children)
 
 
 def pronoun_candidates(token, sent, previous):
@@ -208,6 +223,8 @@ def agrees(token, number):
 
 def check_definite(the, sent, last_seen, mentions, index, glossary):
     head = the.head
+    if head.i < the.i:
+        return  # a misparse: `the` comes before its noun
     lemma = head.lemma_.lower()
     if lemma in SELF_EVIDENT or lemma in glossary or head.ent_type_ in ("DATE", "TIME", "ORDINAL"):
         return
@@ -238,8 +255,12 @@ def lacks_baseline(token, sent):
         return False
     if token.text[0].isupper() and token.i > sent.start:
         return False  # `Hides More` names a button
+    if token.i + 1 < sent.end and token.nbor().text == "-":
+        return False  # `faster-whisper` is a name
+    if sum(t.tag_ in ("JJR", "RBR") and t.i > sent.start and t.nbor(-1).lower_ == "the" for t in sent) >= 2:
+        return False  # `the more files, the slower the scan`
     text = sent.text.lower()
-    if re.search(r"\bthan\b|\bcompared\b|\brelative to\b|\bthe (more|less|\w+er)\b.*\bthe (more|less|\w+er)\b", text):
+    if re.search(r"\bthan\b|\bcompared\b|\brelative to\b", text):
         return False
     if re.search(r"\b(no|any|once|or|even|one|two|three|many|some|\d+) " + re.escape(token.lower_) + r"\b", text):
         return False  # `no more`, `two or more`, `one more`
@@ -264,16 +285,22 @@ def markdown_files(targets):
         if target.is_file():
             yield target
             continue
-        listed = subprocess.run(["git", "-C", target, "ls-files", "-z", "*.md"],
-                                capture_output=True, text=True, check=True).stdout
-        for name in sorted(filter(None, listed.split("\0"))):
+        if not target.is_dir():
+            raise SystemExit(f"dispel: no file or folder at {target}")
+        listed = subprocess.run(["git", "-C", target, "ls-files", "-z", "*.md"], capture_output=True, text=True)
+        if listed.returncode:
+            raise SystemExit(f"dispel: {target} is not in a git repository, so name its files instead")
+        for name in sorted(filter(None, listed.stdout.split("\0"))):
             if (target / name).is_file():
                 yield target / name
 
 
 def collect(targets):
     files = list(markdown_files(targets))
-    with ProcessPoolExecutor(max_workers=min(4, len(files)) or 1, initializer=load_model) as pool:
+    if len(files) < 8:  # starting other processes takes longer than checking a few files
+        load_model()
+        return files, [flag for path in files for flag in check_one(path)]
+    with ProcessPoolExecutor(max_workers=4, initializer=load_model) as pool:
         return files, [flag for flags in pool.map(check_one, files, chunksize=4) for flag in flags]
 
 
@@ -306,7 +333,7 @@ def hook():
     flags = [f for f in check_one(path) if f.sentence not in before]
     if not flags:
         return
-    print(f"dispel: {len(flags)} phrases in the text you just wrote to {path} may stop a reader who has "
+    print(f"dispel: {plural(len(flags), 'phrase')} in the text you just wrote to {path} may stop a reader who has "
           "only the page, and not your context. Prefer being too explicit: rewrite each one so the sentence "
           "names the thing, restructuring the sentence where repeating the noun reads badly. Leave a phrase "
           "alone only when the flag misreads the sentence. Do not mention this check in the document.\n",
@@ -320,7 +347,7 @@ def hook():
             print(f"  line {f.line}: {embolden(f)} ({f.note})", file=sys.stderr)
     if len(flags) > HOOK_LIMIT:
         print(f"\n{len(flags) - HOOK_LIMIT} more are not shown. After fixing these, run: "
-              f"{HERE}/.venv/bin/dispel check '{path}'", file=sys.stderr)
+              f"{sys.argv[0]} check '{path}'", file=sys.stderr)
     raise SystemExit(2)  # exit code 2 is what sends stderr to the agent
 
 
@@ -339,9 +366,13 @@ def text_before(event, path):
     return text.replace(new, old, -1 if tool_input.get("replace_all") else 1)
 
 
+def plural(number, noun):
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+
+
 def summarize(files, flags):
     words = sum(len(p.read_text(errors="replace").split()) for p in files)
-    print(f"\n{len(flags)} flags in {len(files)} files, {words} words")
+    print(f"\n{plural(len(flags), 'flag')} in {plural(len(files), 'file')}, {plural(words, 'word')}")
     for rule, count in Counter(f.rule for f in flags).most_common():
         print(f"  {count:5}  {rule}")
 
@@ -358,7 +389,7 @@ def sheet(targets, per_rule, seed):
     number = 0
     for rule, meaning in RULES.items():
         found = by_rule[rule]
-        sample = sample_across_repos(found, per_rule, picker)
+        sample = sample_across_targets(found, targets, per_rule, picker)
         out.append(f"## {rule}\n\n{meaning[0].upper()}{meaning[1:]}. {len(found)} found, {len(sample)} shown.\n")
         for f in sample:
             number += 1
@@ -370,20 +401,20 @@ def sheet(targets, per_rule, seed):
     print(f"\nwrote {SHEET} with {number} flags")
 
 
-def sample_across_repos(flags, count, picker):
-    """Takes one flag per repository in turn, so one large repository cannot fill the sheet."""
+def sample_across_targets(flags, targets, size, picker):
+    """Takes one flag per target in turn, so one large repository cannot fill the sheet."""
     piles = defaultdict(list)
     for f in flags:
-        piles[repo_name(f.path)].append(f)
+        piles[next(t for t in targets if Path(f.path).is_relative_to(t))].append(f)
     for pile in piles.values():
         picker.shuffle(pile)
     order = sorted(piles)
     picker.shuffle(order)
     picked = []
-    while len(picked) < count and any(piles.values()):
-        for repo in order:
-            if piles[repo] and len(picked) < count:
-                picked.append(piles[repo].pop())
+    while len(picked) < size and any(piles.values()):
+        for target in order:
+            if piles[target] and len(picked) < size:
+                picked.append(piles[target].pop())
     return picked
 
 
@@ -392,12 +423,8 @@ def embolden(flag):
     return f"{flag.sentence[:flag.offset]}**{flag.phrase}**{flag.sentence[end:]}"
 
 
-def repo_name(path):
-    return Path(path).resolve().relative_to(HERE.parent).parts[0]
-
-
 def link(path):
-    return "../" + str(Path(path).resolve().relative_to(HERE.parent)).replace(" ", "%20")
+    return os.path.relpath(Path(path).resolve(), SHEET.parent.resolve()).replace(" ", "%20")
 
 
 def tally():
@@ -426,7 +453,7 @@ A sample from {flags} flags in {files} files. After each `mark:`, write one word
 - **fine**: the linter read the grammar correctly, but the phrase is easy to follow
 - **noise**: the linter misread the sentence
 
-Then run `.venv/bin/dispel tally`.
+Then run `dispel tally`.
 """
 
 

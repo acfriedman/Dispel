@@ -17,11 +17,15 @@ AI agents open that gap easily. An agent writes with a whole session in memory, 
 
 The rules are strict on purpose, and some flags will be wrong. Dispel uses spaCy to read grammar, and grammar alone cannot tell which references a reader finds easy.
 
+Dispel also misses some references. A pronoun that opens a paragraph is never flagged, because Dispel only looks for candidate nouns within one paragraph. Dispel reads headings and table cells to learn which nouns a document introduces, but never flags a phrase in a heading or a cell.
+
 ## Setup
 
-Dispel needs [uv](https://docs.astral.sh/uv/). From a clone of this repository:
+Dispel is written for English text and needs [uv](https://docs.astral.sh/uv/).
 
 ```bash
+git clone https://github.com/acfriedman/Dispel.git
+cd Dispel
 uv sync
 ```
 
@@ -54,4 +58,12 @@ After each Markdown edit, the hook shows the agent the flags in the sentences th
 
 ## Pruning
 
-Add a noun to `glossary.txt` when your readers need no introduction to the noun, as with "the compiler". The glossary applies to `no-antecedent`, `distant-reference` and `missing-context`. For the other rules, change the rule in `dispel.py`.
+Add a noun to `glossary.txt` when your readers need no introduction to the noun, as with "the compiler". The glossary applies to `no-antecedent`, `distant-reference` and `missing-context`. For the other rules, change the rule in `dispel.py`, then run Dispel's tests:
+
+```bash
+uv run pytest -n auto
+```
+
+## License
+
+Copyright 2026 Andrew C. Friedman. Licensed under the [MIT License](LICENSE).
