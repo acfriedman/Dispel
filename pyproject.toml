@@ -1,6 +1,6 @@
 [project]
 name = "dispel"
-version = "0.1.0"
+version = "0.2.0"
 description = "Flags references in Markdown that a reader cannot follow without the writer's context."
 readme = "README.md"
 license = "MIT"
