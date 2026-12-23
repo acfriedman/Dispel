@@ -1,0 +1,5 @@
+.venv/
+__pycache__/
+# Marking a sample by hand: the sheet quotes the documents it samples, and the script lists local folders.
+marks.md
+run.sh

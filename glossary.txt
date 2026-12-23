@@ -1,0 +1,29 @@
+# Nouns the audience already knows, one per line. `the compiler` needs no introduction.
+app
+branch
+browser
+build
+cli
+code
+codebase
+command
+compiler
+default
+developer
+document
+editor
+file
+folder
+linter
+machine
+network
+repo
+repository
+screen
+simulator
+terminal
+user
+command line
+internet
+pull request
+server

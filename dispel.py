@@ -1,0 +1,455 @@
+"""Dispel flags references in Markdown that a reader cannot follow without the writer's context.
+
+    dispel check FILE_OR_FOLDER...     print every flag, with the sentence the flag is in
+    dispel hook                        Claude Code PostToolUse hook: check what an edit wrote
+    dispel sheet FOLDER...             write marks.md, a sample of flags to mark by hand
+    dispel tally                       count the marks in marks.md, per rule
+
+A folder means the Markdown files git tracks in that folder.
+"""
+
+import argparse
+import json
+import random
+import re
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+
+import spacy
+from markdown_it import MarkdownIt
+
+HERE = Path(__file__).parent
+SHEET = HERE / "marks.md"
+GLOSSARY = HERE / "glossary.txt"
+
+RULES = {
+    "bare-demonstrative": "level 1: `this`/`that`/`these`/`those` standing alone, with no noun",
+    "ambiguous-pronoun": "level 1: a pronoun with two or more nouns nearby that it could mean",
+    "distant-reference": "level 2: `the X`, where X was last mentioned many sentences ago",
+    "no-antecedent": "level 3: `the X`, where X was never introduced in the document",
+    "missing-context": "level 3: `the earlier X`, `the original X`, with no X in the last few sentences",
+    "no-baseline": "level 3: a comparison that never says compared with what",
+}
+
+FIXES = {
+    "bare-demonstrative": "put a noun after the demonstrative, or name the thing",
+    "ambiguous-pronoun": "repeat the noun the pronoun stands for",
+    "distant-reference": "say again, in a few words, what the thing is",
+    "no-antecedent": "introduce the thing before using `the`, or say which one",
+    "missing-context": "say what the earlier thing was; the reader never saw it",
+    "no-baseline": "say what the comparison is against",
+}
+
+HOOK_LIMIT = 40  # flags shown to the agent after one edit
+DISTANCE = 30  # sentences since the last mention before `the X` counts as distant
+TOPIC = 4  # mentions after which a noun is one of the document's topics, and never distant
+NEARBY = 3  # sentences within which `the earlier X` counts as explained
+MARKS = ("real", "fine", "noise")
+
+
+@dataclass
+class Flag:
+    rule: str
+    path: str
+    line: int
+    phrase: str
+    note: str
+    before: str
+    sentence: str
+    offset: int  # where the phrase starts in the sentence
+
+
+# --- Reading Markdown -------------------------------------------------------------------------------
+
+
+@dataclass
+class Block:
+    text: str
+    line: int
+    kind: str  # "prose" is checked; "heading" and "cell" only introduce nouns
+
+
+def read_blocks(source):
+    """Yields the prose of a Markdown file, with inline code kept as its bare text."""
+    front = re.match(r"---\n.*?\n---\n", source, re.S)
+    if front:
+        source = "\n" * front.group().count("\n") + source[front.end():]
+    parents = []
+    for token in MarkdownIt("commonmark").enable("table").parse(source):
+        if token.nesting == 1:
+            parents.append(token.type)
+        elif token.nesting == -1:
+            parents.pop()
+        elif token.type == "inline":
+            text = "".join(inline_text(child) for child in token.children or [])
+            text = re.sub(r"\s+", " ", text).strip()
+            if text:
+                kind = "prose"
+                if "heading_open" in parents:
+                    kind = "heading"
+                elif "table_open" in parents:
+                    kind = "cell"
+                yield Block(text, (token.map or [0])[0] + 1, kind)
+
+
+def inline_text(token):
+    if token.type in ("text", "code_inline"):
+        return token.content
+    return " " if token.type in ("softbreak", "hardbreak") else ""
+
+
+# --- Rules ------------------------------------------------------------------------------------------
+
+PRONOUNS = {"it": "Sing", "its": "Sing", "itself": "Sing",
+            "they": "Plur", "them": "Plur", "their": "Plur", "themselves": "Plur"}
+DEMONSTRATIVES = {"this", "that", "these", "those"}
+CONTEXT_WORDS = {"earlier", "previous", "original", "prior", "old", "former", "latter", "initial"}
+# Nouns that point at the document, at time, or at a part of something just named.
+SELF_EVIDENT = {"way", "time", "end", "start", "beginning", "rest", "point", "case", "reason", "day",
+                "same", "thing", "one", "world", "reader", "top", "bottom", "middle", "left", "right",
+                "first", "second", "last", "next", "hand", "whole", "moment", "meantime", "number",
+                "kind", "fact", "idea", "goal", "question", "answer", "problem", "difference", "result"}
+NOT_COMPARISONS = {"later", "further", "rather", "former", "latter", "upper", "lower", "inner",
+                   "outer", "other", "sooner", "longer", "earlier"}
+
+
+def check_file(path, nlp, glossary):
+    blocks = list(read_blocks(path.read_text(errors="replace")))
+    docs = nlp.pipe(((b.text, b) for b in blocks), as_tuples=True, batch_size=128)
+    last_seen = {}  # noun lemma -> index of the sentence that last mentioned the noun
+    mentions = Counter()
+    index = 0
+    flags = []
+    for doc, block in docs:
+        previous = None
+        for sent in doc.sents:
+            index += 1
+            if block.kind == "prose":
+                for rule, token, phrase, note in check_sentence(sent, previous, last_seen, mentions, index, glossary):
+                    flags.append(Flag(rule, str(path), block.line, phrase, note,
+                                      previous.text if previous else "", sent.text,
+                                      phrase_start(token, phrase, sent)))
+            for word in set(mentioned(sent)):
+                last_seen[word] = index
+                mentions[word] += 1
+            previous = sent
+    return flags
+
+
+def phrase_start(token, phrase, sent):
+    start = token.idx - sent.start_char
+    assert sent.text.startswith(phrase, start), (phrase, sent.text)
+    return start
+
+
+def mentioned(sent):
+    """Every word a sentence introduces. A verb counts, so `scan` introduces `the scan`."""
+    for token in sent:
+        if token.is_alpha and not token.is_stop:
+            yield token.lemma_.lower()
+        for part in re.findall(r"[A-Z]?[a-z]{3,}", token.text):  # camelCase and kebab-case names
+            yield part.lower()
+
+
+def check_sentence(sent, previous, last_seen, mentions, index, glossary):
+    for token in sent:
+        word = token.lower_
+        if word in DEMONSTRATIVES and is_bare_demonstrative(token):
+            yield "bare-demonstrative", token, token.text, "no noun after the demonstrative"
+        elif word in PRONOUNS and token.pos_ == "PRON" and not is_pleonastic(token):
+            candidates = pronoun_candidates(token, sent, previous)
+            if len(candidates) >= 2:
+                yield "ambiguous-pronoun", token, token.text, "could be: " + ", ".join(candidates)
+        elif word == "the" and token.dep_ == "det" and token.head.pos_ == "NOUN":
+            yield from check_definite(token, sent, last_seen, mentions, index, glossary)
+        elif token.tag_ in ("JJR", "RBR") and lacks_baseline(token, sent):
+            yield "no-baseline", token, comparison_phrase(token), "compared with what?"
+
+
+def is_bare_demonstrative(token):
+    if token.pos_ != "PRON" or token.tag_ != "DT":
+        return False  # a relative pronoun is WDT, a conjunction is IN
+    if token.dep_ == "det" or any(c.dep_ in ("relcl", "prep", "acl") for c in token.children):
+        return False  # `those of`, `those who` say what they mean
+    return token.dep_ in ("nsubj", "nsubjpass", "dobj", "pobj", "attr", "conj")
+
+
+def is_pleonastic(token):
+    """`It is clear that`, `it takes a minute to`: an `it` that refers to nothing."""
+    if token.lower_ != "it":
+        return False
+    if token.dep_ == "expl":
+        return True
+    verb = token.head
+    clauses = [c for c in verb.subtree if c.dep_ in ("ccomp", "csubj", "xcomp", "advcl", "acl") and c.i > verb.i]
+    if verb.lemma_ in ("be", "seem", "take", "matter", "help", "make", "look") and clauses:
+        return token.dep_ in ("nsubj", "nsubjpass")
+    return False
+
+
+def pronoun_candidates(token, sent, previous):
+    """Every noun the pronoun could mean: nouns before the pronoun in its sentence, or in the sentence before."""
+    number = PRONOUNS[token.lower_]
+    pool = (list(previous) if previous else []) + [t for t in sent if t.i < token.i]
+    seen = {}
+    for noun in pool:
+        if agrees(noun, number) and noun.dep_ not in ("compound", "npadvmod") and noun.ent_type_ not in ("DATE", "TIME"):
+            seen.setdefault(noun.text.lower(), noun.text)
+    return list(seen.values())
+
+
+def agrees(token, number):
+    return token.pos_ in ("NOUN", "PROPN") and token.text[0].isalpha() and (token.morph.get("Number") or ["Sing"])[0] == number
+
+
+def check_definite(the, sent, last_seen, mentions, index, glossary):
+    head = the.head
+    lemma = head.lemma_.lower()
+    if lemma in SELF_EVIDENT or lemma in glossary or head.ent_type_ in ("DATE", "TIME", "ORDINAL"):
+        return
+    modifiers = [t for t in head.lefts if t.i > the.i]
+    if any(t.tag_ in ("JJS", "RBS") or t.lower_ in ("only", "same", "whole", "first", "last") for t in modifiers):
+        return  # `the largest file` picks out its own referent
+    if any(c.dep_ in ("prep", "relcl", "acl", "appos") and c.i > head.i for c in head.children):
+        return  # `the file you opened` says which file
+    phrase = head.doc[the.i:head.i + 1].text
+    names = {lemma, head.lower_}
+    if f"{head.nbor(-1).lower_} {lemma}" in glossary:
+        return
+    earlier_here = {w for w in mentioned(head.doc[sent.start:the.i])} if the.i > sent.start else set()
+    seen_at = index if names & earlier_here else max((last_seen.get(n, 0) for n in names), default=0)
+
+    pointers = [t.lower_ for t in modifiers if t.lower_ in CONTEXT_WORDS]
+    if pointers:
+        if index - seen_at > NEARBY or not seen_at:
+            yield "missing-context", the, phrase, f"`{pointers[0]}` points back, with no `{head.text}` nearby"
+    elif not seen_at:
+        yield "no-antecedent", the, phrase, f"first mention of `{head.text}` in the document"
+    elif index - seen_at > DISTANCE and max(mentions[n] for n in names) < TOPIC:
+        yield "distant-reference", the, phrase, f"last mention of `{head.text}` was {index - seen_at} sentences ago"
+
+
+def lacks_baseline(token, sent):
+    if token.lower_ in NOT_COMPARISONS or not token.text.isalpha():
+        return False
+    if token.text[0].isupper() and token.i > sent.start:
+        return False  # `Hides More` names a button
+    text = sent.text.lower()
+    if re.search(r"\bthan\b|\bcompared\b|\brelative to\b|\bthe (more|less|\w+er)\b.*\bthe (more|less|\w+er)\b", text):
+        return False
+    if re.search(r"\b(no|any|once|or|even|one|two|three|many|some|\d+) " + re.escape(token.lower_) + r"\b", text):
+        return False  # `no more`, `two or more`, `one more`
+    if token.lower_ in ("more", "less", "fewer") and token.head.pos_ in ("NOUN", "PROPN"):
+        return token.head.i > token.i
+    return True
+
+
+def comparison_phrase(token):
+    if token.lower_ in ("more", "less") and token.head.i > token.i:
+        return token.doc[token.i:token.head.i + 1].text
+    if token.head.pos_ == "NOUN" and token.head.i > token.i:
+        return token.doc[token.i:token.head.i + 1].text
+    return token.text
+
+
+# --- Commands ---------------------------------------------------------------------------------------
+
+
+def markdown_files(targets):
+    for target in map(Path, targets):
+        if target.is_file():
+            yield target
+            continue
+        listed = subprocess.run(["git", "-C", target, "ls-files", "-z", "*.md"],
+                                capture_output=True, text=True, check=True).stdout
+        for name in sorted(filter(None, listed.split("\0"))):
+            if (target / name).is_file():
+                yield target / name
+
+
+def collect(targets):
+    files = list(markdown_files(targets))
+    with ProcessPoolExecutor(max_workers=min(4, len(files)) or 1, initializer=load_model) as pool:
+        return files, [flag for flags in pool.map(check_one, files, chunksize=4) for flag in flags]
+
+
+def load_model():
+    global NLP, KNOWN
+    NLP = spacy.load("en_core_web_md")
+    KNOWN = {w.strip().lower() for w in GLOSSARY.read_text().splitlines() if w.strip() and w[0] != "#"}
+
+
+def check_one(path):
+    return check_file(path, NLP, KNOWN)
+
+
+def check(targets):
+    files, flags = collect(targets)
+    for f in flags:
+        print(f"{f.path}:{f.line}: {f.rule}: `{f.phrase}` ({f.note})\n    {f.sentence}")
+    summarize(files, flags)
+
+
+def hook():
+    """Reports flags only in sentences the edit wrote, so each flag reaches the agent once."""
+    event = json.load(sys.stdin)
+    tool_input = event.get("tool_input") or {}
+    path = Path(tool_input.get("file_path") or "")
+    if path.suffix.lower() != ".md" or not path.is_file():
+        return
+    before = " ".join(b.text for b in read_blocks(text_before(event, path)))
+    load_model()
+    flags = [f for f in check_one(path) if f.sentence not in before]
+    if not flags:
+        return
+    print(f"dispel: {len(flags)} phrases in the text you just wrote to {path} may stop a reader who has "
+          "only the page, and not your context. Prefer being too explicit: rewrite each one so the sentence "
+          "names the thing, restructuring the sentence where repeating the noun reads badly. Leave a phrase "
+          "alone only when the flag misreads the sentence. Do not mention this check in the document.\n",
+          file=sys.stderr)
+    by_rule = defaultdict(list)
+    for f in flags[:HOOK_LIMIT]:
+        by_rule[f.rule].append(f)
+    for rule, group in by_rule.items():
+        print(f"{rule}: {FIXES[rule]}", file=sys.stderr)
+        for f in group:
+            print(f"  line {f.line}: {embolden(f)} ({f.note})", file=sys.stderr)
+    if len(flags) > HOOK_LIMIT:
+        print(f"\n{len(flags) - HOOK_LIMIT} more are not shown. After fixing these, run: "
+              f"{HERE}/.venv/bin/dispel check '{path}'", file=sys.stderr)
+    raise SystemExit(2)  # exit code 2 is what sends stderr to the agent
+
+
+def text_before(event, path):
+    """The file as it was before the edit, or an empty string for a new file."""
+    response, tool_input = event.get("tool_response"), event["tool_input"]
+    if isinstance(response, dict) and response.get("originalFile") is not None:
+        return response["originalFile"]
+    if "old_string" not in tool_input:
+        return ""
+    # An Edit result can leave the original out, so undo the edit instead.
+    text = path.read_text(errors="replace")
+    old, new = tool_input["old_string"], tool_input.get("new_string")
+    if not new:
+        return text  # a deletion writes nothing to check
+    return text.replace(new, old, -1 if tool_input.get("replace_all") else 1)
+
+
+def summarize(files, flags):
+    words = sum(len(p.read_text(errors="replace").split()) for p in files)
+    print(f"\n{len(flags)} flags in {len(files)} files, {words} words")
+    for rule, count in Counter(f.rule for f in flags).most_common():
+        print(f"  {count:5}  {rule}")
+
+
+def sheet(targets, per_rule, seed):
+    if SHEET.exists() and re.search(r"^mark: *\w", SHEET.read_text(), re.M):
+        raise SystemExit(f"{SHEET} already holds marks. Move the file away first.")
+    files, flags = collect(targets)
+    by_rule = defaultdict(list)
+    for f in flags:
+        by_rule[f.rule].append(f)
+    picker = random.Random(seed)
+    out = [HEADER.format(files=len(files), flags=len(flags))]
+    number = 0
+    for rule, meaning in RULES.items():
+        found = by_rule[rule]
+        sample = sample_across_repos(found, per_rule, picker)
+        out.append(f"## {rule}\n\n{meaning[0].upper()}{meaning[1:]}. {len(found)} found, {len(sample)} shown.\n")
+        for f in sample:
+            number += 1
+            context = (f.before + " " if f.before else "") + embolden(f)
+            out.append(f"### {number}. `{f.phrase}`\n\n> {context}\n\n{f.note} · "
+                       f"[{Path(f.path).name}:{f.line}]({link(f.path)})\n\nmark: \n")
+    SHEET.write_text("\n".join(out))
+    summarize(files, flags)
+    print(f"\nwrote {SHEET} with {number} flags")
+
+
+def sample_across_repos(flags, count, picker):
+    """Takes one flag per repository in turn, so one large repository cannot fill the sheet."""
+    piles = defaultdict(list)
+    for f in flags:
+        piles[repo_name(f.path)].append(f)
+    for pile in piles.values():
+        picker.shuffle(pile)
+    order = sorted(piles)
+    picker.shuffle(order)
+    picked = []
+    while len(picked) < count and any(piles.values()):
+        for repo in order:
+            if piles[repo] and len(picked) < count:
+                picked.append(piles[repo].pop())
+    return picked
+
+
+def embolden(flag):
+    end = flag.offset + len(flag.phrase)
+    return f"{flag.sentence[:flag.offset]}**{flag.phrase}**{flag.sentence[end:]}"
+
+
+def repo_name(path):
+    return Path(path).resolve().relative_to(HERE.parent).parts[0]
+
+
+def link(path):
+    return "../" + str(Path(path).resolve().relative_to(HERE.parent)).replace(" ", "%20")
+
+
+def tally():
+    counts = defaultdict(Counter)
+    rule = None
+    for line in SHEET.read_text().splitlines():
+        if line.startswith("## "):
+            rule = line[3:].strip()
+        elif line.startswith("mark:"):
+            mark = line[5:].strip().lower()
+            if mark and mark not in MARKS:
+                print(f"unknown mark `{mark}` under {rule}")
+            counts[rule][mark if mark in MARKS else "unmarked"] += 1
+    print(f"{'rule':20}{'real':>6}{'fine':>6}{'noise':>7}{'unmarked':>10}   real, of marked")
+    for rule, c in counts.items():
+        marked = sum(c[m] for m in MARKS)
+        share = f"{100 * c['real'] // marked}%" if marked else "-"
+        print(f"{rule:20}{c['real']:6}{c['fine']:6}{c['noise']:7}{c['unmarked']:10}   {share}")
+
+
+HEADER = """# Marks
+
+A sample from {flags} flags in {files} files. After each `mark:`, write one word:
+
+- **real**: the phrase made you stop, or would make a reader new to the document stop
+- **fine**: the linter read the grammar correctly, but the phrase is easy to follow
+- **noise**: the linter misread the sentence
+
+Then run `.venv/bin/dispel tally`.
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("check").add_argument("targets", nargs="+")
+    sheet_parser = commands.add_parser("sheet")
+    sheet_parser.add_argument("targets", nargs="+")
+    sheet_parser.add_argument("--per-rule", type=int, default=10)
+    sheet_parser.add_argument("--seed", type=int, default=1)
+    commands.add_parser("tally")
+    commands.add_parser("hook")
+    args = parser.parse_args()
+    if args.command == "check":
+        check(args.targets)
+    elif args.command == "sheet":
+        sheet(args.targets, args.per_rule, args.seed)
+    elif args.command == "hook":
+        hook()
+    else:
+        tally()
+
+
+if __name__ == "__main__":
+    main()
