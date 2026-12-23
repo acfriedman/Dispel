@@ -90,6 +90,39 @@ def test_ambiguous_pronoun_looks_one_sentence_back_and_no_further(phrases):
     assert phrases("ambiguous-pronoun", "The loader reads the cache. Birds sing. It runs.") == []
 
 
+@pytest.mark.parametrize("text, note", [
+    ("The loader reads the cache.\n\nIt runs every night.", "could be: loader, cache"),
+    ("The loader reads the cache.\n\n- It runs every night.", "could be: loader, cache"),
+    ("The loader reads the cache.\n\n```\nrun\n```\n\nIt runs every night.", "could be: loader, cache"),
+    ("The loader reads the cache.\n\n| Size |\n| --- |\n| 3 |\n\nIt runs every night.", "could be: loader, cache"),
+    ("## Why the loader fills the cache\n\nIt runs every night.", "could be: loader, cache"),
+    ("It runs every night.", "no singular noun before the pronoun"),
+    ("Birds sing.\n\nIts limit is small.", "no singular noun before the pronoun"),
+    ("The loader is slow.\n\nThey run every night.", "no plural noun before the pronoun"),
+])
+def test_a_pronoun_that_opens_a_paragraph_looks_back_across_the_break(flags, text, note):
+    assert [f.note for f in flags(text) if f.rule == "ambiguous-pronoun"] == [note]
+
+
+@pytest.mark.parametrize("text", [
+    "The loader is slow.\n\nIt runs every night.",  # one candidate
+    "The loader reads the cache.\n\n## Queue\n\nIt runs every night.",  # a heading starts afresh
+    "The loader and the cache are slow.\n\nThey run every night.",  # two singular nouns make a plural
+    "When it starts, the loader waits.",  # the noun follows the pronoun
+    "It is clear that startup is slow.",  # `it` refers to nothing
+    "Each row folds on its own, so opening one leaves the rest at a glance.",  # spaCy reads `folds` as a noun
+    "Each reader loses their place.",  # `their` for one person
+    "## Why the loader fills the cache\n\nThe queue keeps its order.",  # the sentence has its own candidate
+])
+def test_a_pronoun_that_opens_a_paragraph_is_left_alone(phrases, text):
+    assert phrases("ambiguous-pronoun", text) == []
+
+
+def test_the_text_before_an_opening_pronoun_is_kept_as_context(flags):
+    found = flags("The loader reads the cache.\n\nIt runs every night.")
+    assert [f.before for f in found if f.rule == "ambiguous-pronoun"] == ["The loader reads the cache."]
+
+
 # --- no-antecedent
 
 

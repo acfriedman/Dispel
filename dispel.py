@@ -29,7 +29,7 @@ GLOSSARY = HERE / "glossary.txt"
 
 RULES = {
     "bare-demonstrative": "level 1: `this`/`that`/`these`/`those` standing alone, with no noun",
-    "ambiguous-pronoun": "level 1: a pronoun with two or more nouns nearby that it could mean",
+    "ambiguous-pronoun": "level 1: a pronoun with two or more nouns nearby that it could mean, or none before it",
     "distant-reference": "level 2: `the X`, where X was last mentioned many sentences ago",
     "no-antecedent": "level 3: `the X`, where X was never introduced in the document",
     "missing-context": "level 3: `the earlier X`, `the original X`, with no X in the last few sentences",
@@ -126,8 +126,8 @@ def check_file(path, nlp, glossary):
     mentions = Counter()
     index = 0
     flags = []
+    previous = None  # the sentence or heading before, even in an earlier paragraph; a table is skipped over
     for doc, block in docs:
-        previous = None
         for sent in doc.sents:
             index += 1
             if block.kind == "prose":
@@ -138,7 +138,8 @@ def check_file(path, nlp, glossary):
             for word in set(mentioned(sent)):
                 last_seen[word] = index
                 mentions[word] += 1
-            previous = sent
+            if block.kind != "cell":
+                previous = sent
     return flags
 
 
@@ -166,6 +167,9 @@ def check_sentence(sent, previous, last_seen, mentions, index, glossary):
             candidates = pronoun_candidates(token, sent, previous)
             if len(candidates) >= 2:
                 yield "ambiguous-pronoun", token, token.text, "could be: " + ", ".join(candidates)
+            elif not candidates and sent.start == 0 and is_unexplained(token, sent, previous):
+                number = "plural" if PRONOUNS[word] == "Plur" else "singular"
+                yield "ambiguous-pronoun", token, token.text, f"no {number} noun before the pronoun"
         elif word == "the" and token.dep_ == "det" and token.head.pos_ == "NOUN":
             yield from check_definite(token, sent, last_seen, mentions, index, glossary)
         elif token.tag_ in ("JJR", "RBR") and lacks_baseline(token, sent):
@@ -207,14 +211,36 @@ def is_infinitive(token):
 
 
 def pronoun_candidates(token, sent, previous):
-    """Every noun the pronoun could mean: nouns before the pronoun in its sentence, or in the sentence before."""
+    """Every noun the pronoun could mean: nouns before the pronoun in its sentence, or in the sentence before.
+
+    A paragraph break weakens the link, so the sentence before the break counts only when the pronoun's own
+    sentence has no candidate.
+    """
     number = PRONOUNS[token.lower_]
-    pool = (list(previous) if previous else []) + [t for t in sent if t.i < token.i]
+    pool = [t for t in sent if t.i < token.i]
+    if previous and (sent.start > 0 or not any(agrees(t, number) for t in pool)):
+        pool = list(previous) + pool
     seen = {}
     for noun in pool:
         if agrees(noun, number) and noun.dep_ not in ("compound", "npadvmod") and noun.ent_type_ not in ("DATE", "TIME"):
             seen.setdefault(noun.text.lower(), noun.text)
     return list(seen.values())
+
+
+def is_unexplained(token, sent, previous):
+    """Whether a pronoun in a paragraph's first sentence, with no noun that agrees, really has nothing to mean."""
+    before = [*(previous or []), *(t for t in sent if t.i < token.i)]
+    if any(agrees(t, PRONOUNS[token.lower_]) for t in before):
+        return False  # a noun that is no candidate, often because spaCy misread `each row folds on its own`
+    clause = next((t for t in [token, *token.ancestors] if t.dep_ == "advcl"), None)
+    if clause is not None and any(t.pos_ in ("NOUN", "PROPN") and t.i > clause.i for t in clause.head.children):
+        return False  # `when it starts, the loader waits`
+    if PRONOUNS[token.lower_] == "Plur":
+        if any(t.pos_ in ("NOUN", "PROPN", "PRON") for t in sent if t.i < token.i):
+            return False  # `each reader loses their place`
+        if previous and any(t.dep_ == "conj" and t.pos_ in ("NOUN", "PROPN") for t in previous):
+            return False  # `the loader and the cache` make a plural
+    return True
 
 
 def agrees(token, number):

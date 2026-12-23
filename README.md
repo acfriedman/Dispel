@@ -9,7 +9,7 @@ AI agents open that gap easily. An agent writes with a whole session in memory, 
 | Rule | Flags | Example |
 | --- | --- | --- |
 | `bare-demonstrative` | "this", "that", "these" or "those" with no noun | "This makes startup slow." |
-| `ambiguous-pronoun` | a pronoun with two or more nouns nearby that the pronoun could mean | "The loader reads the cache, then clears it." |
+| `ambiguous-pronoun` | a pronoun with two or more nouns nearby that the pronoun could mean, or an opening pronoun with no noun before the pronoun | "The loader reads the cache, then clears it." |
 | `distant-reference` | "the X", where X was last mentioned more than 30 sentences ago | "Rerun the export." |
 | `no-antecedent` | "the X", where the document never introduced X | "The fallback path handles errors." |
 | `missing-context` | "the original X" or "the old X", with no X in the last few sentences | "The original approach was dropped." |
@@ -17,7 +17,7 @@ AI agents open that gap easily. An agent writes with a whole session in memory, 
 
 The rules are strict on purpose, and some flags will be wrong. Dispel uses spaCy to read grammar, and grammar alone cannot tell which references a reader finds easy.
 
-Dispel also misses some references. A pronoun that opens a paragraph is never flagged, because Dispel only looks for candidate nouns within one paragraph. Dispel reads headings and table cells to learn which nouns a document introduces, but never flags a phrase in a heading or a cell.
+When a paragraph opens with a pronoun, Dispel looks for the pronoun's noun in the sentence or heading before the paragraph. Dispel also reads headings and table cells to learn which nouns a document introduces, but never flags a phrase in a heading or a cell.
 
 ## Setup
 
