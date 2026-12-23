@@ -257,5 +257,22 @@ def test_a_flag_points_at_the_phrase(flags):
     assert dispel.embolden(flag) == "Undo this repo's setup for exactly **this**."
 
 
+@pytest.mark.parametrize("text", [
+    'Dispel flags "This is slow" as vague.',
+    "Dispel flags “This is slow” as vague.",
+    'Dispel flags "The queue is faster. This is slow." as vague.',  # a quotation of two sentences
+])
+def test_quotations_are_never_flagged(flags, text):
+    assert flags(text) == []
+
+
+@pytest.mark.parametrize("text", [
+    'Dispel flags "queue" and "cache" as vague. This is slow.',  # between and after quotations
+    'A 27" screen is wide. This is slow.',  # an unpaired mark
+])
+def test_text_outside_quotations_is_flagged(phrases, text):
+    assert phrases("bare-demonstrative", text) == ["This"]
+
+
 def test_headings_and_cells_are_never_flagged(flags):
     assert flags("# This is faster\n\n| This is faster |\n| --- |\n| The queue |\n") == []

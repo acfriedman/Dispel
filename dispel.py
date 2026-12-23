@@ -2,6 +2,7 @@
 
     dispel check FILE_OR_FOLDER...     print every flag, with the sentence the flag is in
     dispel hook                        Claude Code PostToolUse hook: check what an edit wrote
+    dispel reply                       Claude Code UserPromptSubmit hook: check the agent's last reply
     dispel sheet FOLDER...             write marks.md, a sample of flags to mark by hand
     dispel tally                       count the marks in marks.md, per rule
 
@@ -18,6 +19,7 @@ import sys
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from itertools import zip_longest
 from pathlib import Path
 
 import spacy
@@ -46,6 +48,9 @@ FIXES = {
 }
 
 HOOK_LIMIT = 40  # flags shown to the agent after one edit
+REPLY_LIMIT = 5  # flags shown to the agent about its last reply
+REPLY_ORDER = ("missing-context", "bare-demonstrative", "ambiguous-pronoun", "no-antecedent", "no-baseline",
+               "distant-reference")
 DISTANCE = 30  # sentences since the last mention before `the X` counts as distant
 TOPIC = 4  # mentions after which a noun is one of the document's topics, and never distant
 NEARBY = 3  # sentences within which `the earlier X` counts as explained
@@ -120,19 +125,27 @@ NOT_COMPARISONS = {"later", "further", "rather", "former", "latter", "upper", "l
 
 
 def check_file(path, nlp, glossary):
-    blocks = list(read_blocks(path.read_text(errors="replace")))
+    return check_text(path.read_text(errors="replace"), str(path), nlp, glossary)
+
+
+def check_text(source, path, nlp, glossary, introduced=()):
+    """Flags the references in some Markdown. `introduced` holds words the reader has met before the text."""
+    blocks = list(read_blocks(source))
     docs = nlp.pipe(((b.text, b) for b in blocks), as_tuples=True, batch_size=128)
-    last_seen = {}  # noun lemma -> index of the sentence that last mentioned the noun
-    mentions = Counter()
-    index = 0
+    last_seen = dict.fromkeys(introduced, 1)  # noun lemma -> index of the sentence that last mentioned the noun
+    mentions = Counter(introduced)
+    index = 1
     flags = []
     previous = None  # the sentence or heading before, even in an earlier paragraph; a table is skipped over
     for doc, block in docs:
+        quotes = [match.span() for match in re.finditer(r'"[^"]*"|“[^”]*”', block.text)]
         for sent in doc.sents:
             index += 1
             if block.kind == "prose":
                 for rule, token, phrase, note in check_sentence(sent, previous, last_seen, mentions, index, glossary):
-                    flags.append(Flag(rule, str(path), block.line, phrase, note,
+                    if any(start < token.idx < end for start, end in quotes):
+                        continue  # a writer cannot reword a quotation
+                    flags.append(Flag(rule, path, block.line, phrase, note,
                                       previous.text if previous else "", sent.text,
                                       phrase_start(token, phrase, sent)))
             for word in set(mentioned(sent)):
@@ -392,6 +405,70 @@ def text_before(event, path):
     return text.replace(new, old, -1 if tool_input.get("replace_all") else 1)
 
 
+def reply():
+    """Tells the agent about vague phrases in the reply before this prompt.
+
+    A reply cannot be fixed once the person has read it, so the flags only steer the next reply. Nothing here may
+    exit with code 2, which would block the person's prompt.
+    """
+    event = json.load(sys.stdin)
+    path = Path(event.get("transcript_path") or "")
+    if not path.is_file():
+        return
+    earlier, last = split_transcript(path)
+    if not last:
+        return
+    load_model()
+    flags = worst(check_text(last, "reply", NLP, KNOWN, words_in(earlier)))
+    if not flags:
+        return
+    lines = "\n".join(f"- {embolden(f)} ({FIXES[f.rule]})" for f in flags)
+    context = ("dispel: these phrases in your last reply may have stopped the person, who has only the words on "
+               f"screen and not your context:\n{lines}\nWrite your next reply so that each sentence names the "
+               "thing. Do not mention this note, apologize, or restate the last reply. Some flags are misreads; "
+               "ignore those.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}))
+
+
+def split_transcript(path):
+    """The text the person has seen in a Claude Code session: everything before the last reply, and that reply."""
+    seen = []
+    last = None
+    for line in path.read_text(errors="replace").splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue  # the last line may be half written
+        if not isinstance(entry, dict) or entry.get("isSidechain") or entry.get("isMeta") or entry.get("isCompactSummary"):
+            continue
+        content = (entry.get("message") or {}).get("content")
+        if entry.get("type") == "assistant" and isinstance(content, list):
+            text = "\n\n".join(b["text"] for b in content if b.get("type") == "text")
+            if text.strip():
+                last = len(seen)
+                seen.append(text)
+        elif entry.get("type") == "user" and (entry.get("origin") or {}).get("kind", "human") == "human":
+            if isinstance(content, list):  # tool results are lists too, but hold no text blocks
+                content = "\n\n".join(b["text"] for b in content if b.get("type") == "text")
+            seen.append(content or "")
+    if last is None:
+        return "", ""
+    return "\n".join(seen[:last]), seen[last]
+
+
+def words_in(text):
+    """Every word in the text, with a plural also counted as its singular."""
+    words = {w.lower() for w in re.findall(r"[A-Z]?[a-z]{2,}|[A-Z]{2,}", text)}
+    return words | {w[:-1] for w in words if w.endswith("s")}
+
+
+def worst(flags):
+    """The first flag of each rule, then the second of each, up to the limit, so no one rule fills the note."""
+    by_rule = {rule: [f for f in flags if f.rule == rule] for rule in REPLY_ORDER}
+    rounds = zip_longest(*by_rule.values())
+    return [f for group in rounds for f in group if f][:REPLY_LIMIT]
+
+
 def plural(number, noun):
     return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
 
@@ -493,6 +570,7 @@ def main():
     sheet_parser.add_argument("--seed", type=int, default=1)
     commands.add_parser("tally")
     commands.add_parser("hook")
+    commands.add_parser("reply")
     args = parser.parse_args()
     if args.command == "check":
         check(args.targets)
@@ -500,6 +578,8 @@ def main():
         sheet(args.targets, args.per_rule, args.seed)
     elif args.command == "hook":
         hook()
+    elif args.command == "reply":
+        reply()
     else:
         tally()
 

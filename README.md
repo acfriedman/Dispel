@@ -17,7 +17,7 @@ AI agents open that gap easily. An agent writes with a whole session in memory, 
 
 The rules are strict on purpose, and some flags will be wrong. Dispel uses spaCy to read grammar, and grammar alone cannot tell which references a reader finds easy.
 
-When a paragraph opens with a pronoun, Dispel looks for the pronoun's noun in the sentence or heading before the paragraph. Dispel also reads headings and table cells to learn which nouns a document introduces, but never flags a phrase in a heading or a cell.
+When a paragraph opens with a pronoun, Dispel looks for the pronoun's noun in the sentence or heading before the paragraph. Dispel also reads headings and table cells to learn which nouns a document introduces, but never flags a phrase in a heading or a cell. Dispel also skips anything inside double quotation marks, because a writer cannot reword a quotation.
 
 ## Setup
 
@@ -55,6 +55,26 @@ Add a hook to `~/.claude/settings.json`, with the full path to your clone:
 ```
 
 After each Markdown edit, the hook shows the agent the flags in the sentences that edit wrote. Each flag appears once, so an agent can leave a wrong flag alone without being asked again.
+
+## Checking chat replies
+
+A second hook checks the replies an agent writes in chat. Add an entry next to `PostToolUse` in the same `hooks` block:
+
+```json
+"UserPromptSubmit": [
+  {
+    "hooks": [
+      { "type": "command", "command": "/path/to/Dispel/.venv/bin/dispel reply || true", "timeout": 10 }
+    ]
+  }
+]
+```
+
+Keep the `|| true`: Claude Code blocks your message when this kind of hook exits with code 2, and `|| true` makes sure a broken install never does.
+
+When you send a message, Dispel checks the agent's last reply and gives the agent a note with up to five vague phrases from that reply. The note comes one reply late: the reply you already read stays the same, and only the agent's next reply can improve. Claude Code adds the note to the agent's context without showing the note to you.
+
+A word counts as introduced when you or the agent used the word earlier in the same conversation. A word that appears only in a file or in a tool's output does not count, because you may never have seen the file or the output.
 
 ## Pruning
 
