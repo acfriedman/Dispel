@@ -76,7 +76,7 @@ When you send a message, Dispel checks the agent's last reply and gives the agen
 
 A word counts as introduced when you or the agent used the word earlier in the same conversation. A word that appears only in a file or in a tool's output does not count, because you may never have seen the file or the output.
 
-Words also fade. One mention lasts about 300 words of chat, and each further message that uses the word makes the word last longer: three messages keep a word for about 2,700 words. Once a word has faded, Dispel asks the agent to say again what the thing is. The same goes for names in code style, such as `MessageDisplay`. The 300 is a starting guess, set by `MEMORY_SPAN` in `dispel.py`.
+Words also fade. One mention lasts about 50 words of chat, and a word lasts longer each time another message uses the word: a word from three messages lasts about 450 words. A word can even fade inside one long reply. Once a word has faded, Dispel asks the agent to say again what the thing is. The same goes for names in code style, such as `MessageDisplay`. To change the 50, edit `MEMORY_SPAN` in `dispel.py`.
 
 ## Pruning
 

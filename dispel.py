@@ -53,7 +53,7 @@ REPLY_LIMIT = 5  # flags shown to the agent about its last reply
 DRAFT_LIMIT = 10  # flags sent back for rewriting before a reply is shown
 REPLY_ORDER = ("missing-context", "distant-reference", "bare-demonstrative", "ambiguous-pronoun", "no-antecedent",
                "no-baseline")
-MEMORY_SPAN = 300  # words of chat a reader remembers a word for, after one mention
+MEMORY_SPAN = 50  # words of chat a reader remembers a word for, after one mention
 DISTANCE = 30  # sentences since the last mention before `the X` counts as distant
 TOPIC = 4  # mentions after which a noun is one of the document's topics, and never distant
 NEARBY = 3  # sentences within which `the earlier X` counts as explained
@@ -134,43 +134,63 @@ def check_file(path, nlp, glossary):
 
 
 def check_text(source, path, nlp, glossary, memory=None):
-    """Flags the references in some Markdown. `memory` holds what the reader met before the text, in a chat."""
-    memory = memory or Memory([])
-    introduced = memory.remembered
-    told = set()  # names in code style that this text has used
+    """Flags the references in some Markdown. In a chat, `memory` holds what the reader met before the text."""
     blocks = list(read_blocks(source))
     docs = nlp.pipe(((b.text, b) for b in blocks), as_tuples=True, batch_size=128)
-    last_seen = dict.fromkeys(introduced, 1)  # noun lemma -> index of the sentence that last mentioned the noun
-    mentions = Counter(introduced)
-    index = 1
+    last_seen = {}  # noun lemma -> index of the sentence that last mentioned the noun
+    mentions = Counter()
+    index = 0
+    words_before = 0  # words in the blocks before this one
     flags = []
     previous = None  # the sentence or heading before, even in an earlier paragraph; a table is skipped over
     for doc, block in docs:
         quotes = [match.span() for match in re.finditer(r'"[^"]*"|“[^”]*”', block.text)]
         for sent in doc.sents:
             index += 1
+            found = []
             if block.kind == "prose":
-                for name in block.names:
-                    if name in told or name not in sent.text:
-                        continue
-                    told.add(name)
-                    if ago := memory.faded_name(name):
-                        flags.append(Flag("distant-reference", path, block.line, name, since(name, ago),
-                                          previous.text if previous else "", sent.text, sent.text.index(name)))
-                for rule, token, phrase, note in check_sentence(sent, previous, last_seen, mentions, index, glossary):
-                    if rule == "no-antecedent" and (word := memory.faded_word(token.head)):
-                        rule, note = "distant-reference", since(*word)
-                    if any(start < token.idx < end for start, end in quotes):
-                        continue  # a writer cannot reword a quotation
-                    flags.append(Flag(rule, path, block.line, phrase, note,
-                                      previous.text if previous else "", sent.text,
-                                      phrase_start(token, phrase, sent)))
+                # A chat goes by the reader's memory, so there every `the X` is a question for `memory`.
+                found = check_sentence(sent, previous, {} if memory else last_seen, mentions, index, glossary)
+                found = [(rule, phrase, note, token.idx, token.head) for rule, token, phrase, note in found]
+                if memory:
+                    found = list(recall(found, block, sent, memory, words_before))
+            for rule, phrase, note, start, _ in found:
+                if any(opening < start < closing for opening, closing in quotes):
+                    continue  # a writer cannot reword a quotation
+                offset = start - sent.start_char
+                assert sent.text.startswith(phrase, offset), (phrase, sent.text)
+                flags.append(Flag(rule, path, block.line, phrase, note, previous.text if previous else "",
+                                  sent.text, offset))
             for word in set(mentioned(sent)):
                 last_seen[word] = index
                 mentions[word] += 1
+            if memory:
+                memory.read(sent.text, block.names, words_before + len(block.text[:sent.start_char].split()))
             if block.kind != "cell":
                 previous = sent
+        words_before += len(block.text.split())
     return flags
+
+
+def recall(found, block, sent, memory, words_before):
+    """Drops the nouns the reader remembers, and marks the ones the reader has lost as distant."""
+    def words_at(start):
+        return words_before + len(block.text[:start].split())
+
+    for rule, phrase, note, start, head in found:
+        if rule in ("no-antecedent", "missing-context"):
+            ago, is_remembered = memory.recall((head.lemma_.lower(), head.lower_), words_at(start))
+            if is_remembered:
+                continue
+            if ago and rule == "no-antecedent":
+                rule, note = "distant-reference", since(head.text, ago)
+        yield rule, phrase, note, start, head
+    for name in dict.fromkeys(block.names):
+        if name in sent.text and "/" not in name:  # a path says where the file is
+            start = sent.start_char + sent.text.index(name)
+            ago, is_remembered = memory.recall((name,), words_at(start))
+            if ago and not is_remembered:
+                yield "distant-reference", name, since(name, ago), start, None
 
 
 def since(name, ago):
@@ -178,48 +198,51 @@ def since(name, ago):
 
 
 class Memory:
-    """What a reader still remembers of a conversation, given its messages, oldest first.
+    """What a reader still remembers of a chat, given its messages, oldest first.
 
     A word fades as the reader reads on, and lasts longer each time another message uses the word again. Each
-    mention leaves a trace that weakens with the square root of the words read since, and the traces add up. So one
+    message leaves a trace that weakens with the square root of the words read since, and the traces add up. So one
     mention lasts MEMORY_SPAN words, and mentions in n messages last about n squared times as long. Repeats inside
     one message count once, because a crammed word is soon forgotten.
     """
 
     def __init__(self, messages):
-        self.messages = messages
-        sizes = [len(text.split()) for text in messages]
-        self.read_since = [sum(sizes[i + 1:]) + 1 for i in range(len(sizes))]
-        traces = defaultdict(list)
-        for text, ago in zip(messages, self.read_since):
-            for word in words_in(text):
-                traces[word].append(ago)
-        self.remembered = {word for word, agos in traces.items() if lasts(agos)}
-        self.faded = {word: min(agos) for word, agos in traces.items() if not lasts(agos)}
+        self.traces = defaultdict(list)  # word or name -> words read between each message's mention and now
+        self.said = {}  # word or name -> where the text being checked last used the word
+        left = sum(len(text.split()) for text in messages)
+        for text in messages:
+            for term, at in places(text).items():
+                self.traces[term].append(left - at)
+            left -= len(text.split())
 
-    def faded_word(self, noun):
-        """The noun and the words read since its last mention, when the reader met the noun but has lost it."""
-        for word in (noun.lemma_.lower(), noun.lower_):
-            if word in self.faded:
-                return noun.text, self.faded[word]
-        return None
+    def read(self, text, names, start):
+        """Remembers a sentence of the text being checked, which begins `start` words into that text."""
+        for term, at in places(text).items():
+            self.said[term] = start + at
+        for name in names:
+            if name in text:
+                self.said[name] = start + len(text[:text.rindex(name)].split())
 
-    def faded_name(self, name):
-        """The words read since the last mention of a name in code style, when the reader has lost the name."""
-        if "/" in name:
-            return None  # a path says where the file is
-        agos = [ago for text, ago in zip(self.messages, self.read_since) if name in text]
-        return min(agos) if agos and not lasts(agos) else None
-
-
-def lasts(agos):
-    return sum(ago ** -0.5 for ago in agos) >= MEMORY_SPAN ** -0.5
+    def recall(self, terms, at):
+        """The words read since the last mention of any of the terms, or None, and whether the reader remembers."""
+        term = next((t for t in terms if t in self.traces or t in self.said), None)
+        agos = [ago + at for ago in self.traces.get(term, [])]
+        if term in self.said:
+            agos.append(at - self.said[term])
+        if not agos:
+            return None, False
+        return min(agos), sum(max(ago, 1) ** -0.5 for ago in agos) >= MEMORY_SPAN ** -0.5
 
 
-def phrase_start(token, phrase, sent):
-    start = token.idx - sent.start_char
-    assert sent.text.startswith(phrase, start), (phrase, sent.text)
-    return start
+def places(text):
+    """Where a text last uses each word, and each name in code style, counted in words from the text's start."""
+    found = {}
+    for at, piece in enumerate(text.split()):
+        for word in words_in(piece):
+            found[word] = at
+    for match in re.finditer(r"`([^`\n]+)`", text):
+        found[match[1]] = len(text[:match.start()].split())
+    return found
 
 
 def mentioned(sent):
