@@ -4,6 +4,7 @@
     dispel hook                        Claude Code PostToolUse hook: check what an edit wrote
     dispel reply                       Claude Code UserPromptSubmit hook: check the agent's last reply
     dispel draft                       check a reply the person has not seen yet; reads and writes JSON
+    dispel chat                        print the last part of a chat, as the person saw the chat; reads and writes JSON
     dispel sheet FOLDER...             write marks.md, a sample of flags to mark by hand
     dispel tally                       count the marks in marks.md, per rule
 
@@ -23,7 +24,6 @@ from dataclasses import dataclass
 from itertools import zip_longest
 from pathlib import Path
 
-import spacy
 from markdown_it import MarkdownIt
 
 HERE = Path(__file__).parent
@@ -55,6 +55,7 @@ REPLY_LIMIT = 5  # flags shown to the agent about its last reply
 DRAFT_LIMIT = 10  # flags sent back for rewriting before a reply is shown
 REPLY_ORDER = ("unseen-name", "missing-context", "distant-reference", "bare-demonstrative", "ambiguous-pronoun",
                "no-antecedent", "no-baseline")
+CHAT_WORDS = 600  # words of chat that `dispel chat` prints, for a second model to read
 MEMORY_SPAN = 50  # words of chat a reader remembers a word for, after one mention
 DISTANCE = 4  # sentences since the last mention before `the X` counts as distant
 TOPIC = 4  # mentions after which a noun is one of the document's topics, and never distant
@@ -451,6 +452,8 @@ def collect(targets):
 
 
 def load_model():
+    import spacy  # here, because loading spaCy is slow and `dispel chat` does without
+
     global NLP, KNOWN
     NLP = spacy.load("en_core_web_md")
     KNOWN = {w.strip().lower() for w in GLOSSARY.read_text().splitlines() if w.strip() and w[0] != "#"}
@@ -549,6 +552,16 @@ def draft():
     print(json.dumps({"flags": [
         {"rule": f.rule, "phrase": f.phrase, "sentence": embolden(f), "note": f.note, "fix": FIXES[f.rule]}
         for f in flags]}))
+
+
+def chat():
+    """Reads `{"transcript_path"}` from standard input, and prints `{"chat"}`: the last CHAT_WORDS words of the chat."""
+    path = Path(json.load(sys.stdin).get("transcript_path") or "")
+    text = "\n\n".join(f"[{role}] {text}" for role, text in seen_in(path) if text.strip()) if path.is_file() else ""
+    words = list(re.finditer(r"\S+", text))
+    if len(words) > CHAT_WORDS:
+        text = text[words[-CHAT_WORDS].start():]
+    print(json.dumps({"chat": text}))
 
 
 def split_transcript(path):
@@ -730,6 +743,7 @@ def main():
     commands.add_parser("hook")
     commands.add_parser("reply")
     commands.add_parser("draft")
+    commands.add_parser("chat")
     args = parser.parse_args()
     if args.command == "check":
         check(args.targets)
@@ -741,6 +755,8 @@ def main():
         reply()
     elif args.command == "draft":
         draft()
+    elif args.command == "chat":
+        chat()
     else:
         tally()
 

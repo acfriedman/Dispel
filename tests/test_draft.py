@@ -20,6 +20,16 @@ def draft(monkeypatch, capsys):
     return run
 
 
+@pytest.fixture
+def chat(monkeypatch, capsys):
+    def run(**request):
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(request)))
+        dispel.chat()
+        return json.loads(capsys.readouterr().out)["chat"]
+
+    return run
+
+
 def session(tmp_path, *entries):
     path = tmp_path / "session.jsonl"
     path.write_text("".join(json.dumps({"type": role, "message": {"content": content}}) + "\n" for role, content in entries))
@@ -56,3 +66,23 @@ def test_a_missing_transcript_still_checks_the_draft(draft):
 
 def test_flags_are_limited(draft):
     assert len(draft(f"{VAGUE} " * 30)) == dispel.DRAFT_LIMIT
+
+
+# --- The chat a second model reads
+
+
+def test_the_chat_holds_only_what_the_person_saw(chat, tmp_path):
+    path = session(tmp_path, ("user", "What about\na queue?"), ("user", [{"type": "tool_result", "content": "LoaderKit"}]),
+                   ("assistant", [{"type": "text", "text": "A cache."}]))
+    assert chat(transcript_path=path) == "[user] What about\na queue?\n\n[assistant] A cache."
+
+
+def test_a_long_chat_keeps_the_newest_words(chat, tmp_path):
+    path = session(tmp_path, ("user", "old " * dispel.CHAT_WORDS), ("user", "new " * (dispel.CHAT_WORDS - 10)))
+    words = chat(transcript_path=path).split()
+    assert len(words) == dispel.CHAT_WORDS
+    assert (words.count("old"), words.count("new")) == (9, dispel.CHAT_WORDS - 10)
+
+
+def test_a_missing_transcript_is_an_empty_chat(chat):
+    assert chat() == chat(transcript_path="/missing.jsonl") == ""

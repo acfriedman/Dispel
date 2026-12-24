@@ -1,6 +1,6 @@
 {
   "name": "dispel",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Rewords vague phrases in a reply before the reply is shown.",
   "author": { "name": "Andrew C. Friedman" },
   "homepage": "https://github.com/acfriedman/Dispel",
@@ -11,6 +11,12 @@
       "title": "Dispel command",
       "description": "Full path to the dispel command in your clone, such as /path/to/Dispel/.venv/bin/dispel",
       "required": true
+    },
+    "reader": {
+      "type": "boolean",
+      "title": "Second reader",
+      "description": "Have Sonnet read each reply with only the last 600 words of the chat, and name what a reader could not place. Costs one more model request for each reply.",
+      "default": true
     },
     "log": {
       "type": "string",

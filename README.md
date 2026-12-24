@@ -85,7 +85,12 @@ Words also fade. One mention lasts about 50 words of chat, and a word lasts long
 
 The hooks above tell an agent about vague phrases after the fact. The Dispel mod fixes the phrases first. A mod is a Claude Code plugin that can change what Claude Code shows you.
 
-When a reply is finished, the mod holds the reply back and runs Dispel on the text. If Dispel flags a phrase, the mod asks the same model, which still has the whole conversation in mind, to reword the flagged sentences. You then see one reply, already reworded.
+When a reply is finished, the mod holds the reply back and has the reply checked in two ways at once:
+
+- **Dispel** runs its rules on the reply.
+- **A second reader**, the Sonnet model, reads the reply with only the last 600 words of the chat, and never the files or tool output the agent saw. The second reader names up to five phrases that a person could not place. The second reader catches what grammar cannot, such as "Quorum fencing is now on", where nobody has said what quorum fencing is.
+
+If either check finds a phrase, the mod asks the model that wrote the reply, which still has the whole conversation in mind, to reword the sentence. You then see one reply, already reworded.
 
 Install the mod from a terminal, with the full path to your clone:
 
@@ -96,8 +101,9 @@ claude plugin install dispel --marketplace acfriedman/Dispel --config command=/p
 What to expect from the mod:
 
 - A reply appears all at once instead of word by word, because Dispel needs the whole reply. In early use, checking and rewording a reply took 2 to 6 seconds.
-- Each rewording is an extra request to the model, so a reworded reply costs more tokens than the same reply without the mod.
-- If Dispel or the model fails, you see the reply as written.
+- Each rewording is an extra request to the model that wrote the reply, so a reworded reply costs more tokens than the same reply without the mod.
+- The second reader adds one short Sonnet request to every reply, even a clear one. To switch the second reader off, add `--config reader=false` to the install command.
+- If one check fails, the other check still counts. If both checks or the rewording fail, you see the reply as written.
 - The mod drops a rewording that loses a number, a link or a piece of code. A rewording could still shift what a sentence means.
 - Subagents, and messages before a tool call, are left alone.
 
