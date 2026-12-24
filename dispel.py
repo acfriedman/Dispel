@@ -2,7 +2,6 @@
 
     dispel check FILE_OR_FOLDER...     print every flag, with the sentence the flag is in
     dispel hook                        Claude Code PostToolUse hook: check what an edit wrote
-    dispel reply                       Claude Code UserPromptSubmit hook: check the agent's last reply
     dispel draft                       check a reply the person has not seen yet; reads and writes JSON
     dispel chat                        print the last part of a chat, as the person saw the chat; reads and writes JSON
     dispel sheet FOLDER...             write marks.md, a sample of flags to mark by hand
@@ -51,7 +50,6 @@ FIXES = {
 }
 
 HOOK_LIMIT = 40  # flags shown to the agent after one edit
-REPLY_LIMIT = 5  # flags shown to the agent about its last reply
 DRAFT_LIMIT = 10  # flags sent back for rewriting before a reply is shown
 REPLY_ORDER = ("unseen-name", "missing-context", "distant-reference", "bare-demonstrative", "ambiguous-pronoun",
                "no-antecedent", "no-baseline")
@@ -515,31 +513,6 @@ def text_before(event, path):
     return text.replace(new, old, -1 if tool_input.get("replace_all") else 1)
 
 
-def reply():
-    """Tells the agent about vague phrases in the reply before this prompt.
-
-    A reply cannot be fixed once the person has read it, so the flags only steer the next reply. Nothing here may
-    exit with code 2, which would block the person's prompt.
-    """
-    event = json.load(sys.stdin)
-    path = Path(event.get("transcript_path") or "")
-    if not path.is_file():
-        return
-    earlier, last = split_transcript(path)
-    if not last:
-        return
-    load_model()
-    flags = worst(check_text(last, "reply", NLP, KNOWN, Memory(earlier, behind_the_chat(path))), REPLY_LIMIT)
-    if not flags:
-        return
-    lines = "\n".join(f"- {embolden(f)} ({FIXES[f.rule]})" for f in flags)
-    context = ("dispel: these phrases in your last reply may have stopped the person, who has only the words on "
-               f"screen and not your context:\n{lines}\nWrite your next reply so that each sentence names the "
-               "thing. Do not mention this note, apologize, or restate the last reply. Some flags are misreads; "
-               "ignore those.")
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}))
-
-
 def draft():
     """Checks `{"text", "transcript_path"}` from standard input, and prints `{"flags": [...]}`, the worst first."""
     request = json.load(sys.stdin)
@@ -562,15 +535,6 @@ def chat():
     if len(words) > CHAT_WORDS:
         text = text[words[-CHAT_WORDS].start():]
     print(json.dumps({"chat": text}))
-
-
-def split_transcript(path):
-    """The messages the person has seen in a Claude Code session before the last reply, and the last reply."""
-    seen = list(seen_in(path))
-    last = max((i for i, (role, _) in enumerate(seen) if role == "assistant"), default=None)
-    if last is None:
-        return [], ""
-    return [text for _, text in seen[:last]], seen[last][1]
 
 
 def seen_in(path):
@@ -741,7 +705,6 @@ def main():
     sheet_parser.add_argument("--seed", type=int, default=1)
     commands.add_parser("tally")
     commands.add_parser("hook")
-    commands.add_parser("reply")
     commands.add_parser("draft")
     commands.add_parser("chat")
     args = parser.parse_args()
@@ -751,8 +714,6 @@ def main():
         sheet(args.targets, args.per_rule, args.seed)
     elif args.command == "hook":
         hook()
-    elif args.command == "reply":
-        reply()
     elif args.command == "draft":
         draft()
     elif args.command == "chat":

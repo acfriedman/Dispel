@@ -57,33 +57,9 @@ Add a hook to `~/.claude/settings.json`, with the full path to your clone:
 
 After each Markdown edit, the hook shows the agent the flags in the sentences that edit wrote. Each flag appears once, so an agent can leave a wrong flag alone without being asked again.
 
-## Checking chat replies
+## Fixing chat replies before you see them
 
-A second hook checks the replies an agent writes in chat. Add an entry next to `PostToolUse` in the same `hooks` block:
-
-```json
-"UserPromptSubmit": [
-  {
-    "hooks": [
-      { "type": "command", "command": "/path/to/Dispel/.venv/bin/dispel reply || true", "timeout": 10 }
-    ]
-  }
-]
-```
-
-Keep the `|| true`: Claude Code blocks your message when this kind of hook exits with code 2, and `|| true` makes sure a broken install never does.
-
-When you send a message, Dispel checks the agent's last reply and gives the agent a note with up to five vague phrases from that reply. The note comes one reply late: the reply you already read stays the same, and only the agent's next reply can improve. Claude Code adds the note to the agent's context without showing the note to you.
-
-A word counts as introduced when you or the agent used the word earlier in the same conversation. A word that appears only in a file or in a tool's output does not count, because you may never have seen the file or the output.
-
-The `unseen-name` rule goes further, and flags the first use of a name that the agent met in a file or a tool's output and that never came up in the conversation. A name here means a word in code style, such as `shared.tsx`, or a word written like `RowReconciler` or `row_count`. Dispel cannot tell whether the reply already explains the name, so the agent leaves the flag alone when the reply does. An ordinary word that only the agent saw, as in "a reconciler", is still missed.
-
-Words also fade. One mention lasts about 50 words of chat, and a word lasts longer each time another message uses the word: a word from three messages lasts about 450 words. A word can even fade inside one long reply. Once a word has faded, Dispel asks the agent to say again what the thing is. The same goes for names in code style, such as `MessageDisplay`. To change the 50, edit `MEMORY_SPAN` in `dispel.py`.
-
-## Fixing replies before you see them
-
-The hooks above tell an agent about vague phrases after the fact. The Dispel mod fixes the phrases first. A mod is a Claude Code plugin that can change what Claude Code shows you.
+The Dispel mod checks the replies an agent writes in chat, and has vague phrases reworded before you see the reply. A mod is a Claude Code plugin that can change what Claude Code shows you.
 
 When a reply is finished, the mod holds the reply back and has the reply checked in two ways at once:
 
@@ -108,6 +84,14 @@ What to expect from the mod:
 - Subagents, and messages before a tool call, are left alone.
 
 To see what the mod changes, add `--config log=/path/to/dispel-log.jsonl` to the install command. The log holds excerpts of your chats, so the log is off unless you set a path.
+
+### What counts as introduced in a chat
+
+A word counts as introduced when you or the agent used the word earlier in the same conversation. A word that appears only in a file or in a tool's output does not count, because you may never have seen the file or the output.
+
+The `unseen-name` rule goes further, and flags the first use of a name that the agent met in a file or a tool's output and that never came up in the conversation. A name here means a word in code style, such as `shared.tsx`, or a word written like `RowReconciler` or `row_count`. Dispel cannot tell whether the reply already explains the name, so the agent leaves the flag alone when the reply does. An ordinary word that only the agent saw, as in "a reconciler", is still missed.
+
+Words also fade. One mention lasts about 50 words of chat, and a word lasts longer each time another message uses the word: a word from three messages lasts about 450 words. A word can even fade inside one long reply. Once a word has faded, Dispel asks the agent to say again what the thing is. The same goes for names in code style, such as `MessageDisplay`. To change the 50, edit `MEMORY_SPAN` in `dispel.py`.
 
 ## Pruning
 
