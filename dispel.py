@@ -3,6 +3,7 @@
     dispel check FILE_OR_FOLDER...     print every flag, with the sentence the flag is in
     dispel hook                        Claude Code PostToolUse hook: check what an edit wrote
     dispel reply                       Claude Code UserPromptSubmit hook: check the agent's last reply
+    dispel draft                       check a reply the person has not seen yet; reads and writes JSON
     dispel sheet FOLDER...             write marks.md, a sample of flags to mark by hand
     dispel tally                       count the marks in marks.md, per rule
 
@@ -49,8 +50,10 @@ FIXES = {
 
 HOOK_LIMIT = 40  # flags shown to the agent after one edit
 REPLY_LIMIT = 5  # flags shown to the agent about its last reply
-REPLY_ORDER = ("missing-context", "bare-demonstrative", "ambiguous-pronoun", "no-antecedent", "no-baseline",
-               "distant-reference")
+DRAFT_LIMIT = 10  # flags sent back for rewriting before a reply is shown
+REPLY_ORDER = ("missing-context", "distant-reference", "bare-demonstrative", "ambiguous-pronoun", "no-antecedent",
+               "no-baseline")
+MEMORY_SPAN = 300  # words of chat a reader remembers a word for, after one mention
 DISTANCE = 30  # sentences since the last mention before `the X` counts as distant
 TOPIC = 4  # mentions after which a noun is one of the document's topics, and never distant
 NEARBY = 3  # sentences within which `the earlier X` counts as explained
@@ -77,6 +80,7 @@ class Block:
     text: str
     line: int
     kind: str  # "prose" is checked; "heading" and "cell" only introduce nouns
+    names: tuple = ()  # what the block writes in code style, such as `MessageDisplay`
 
 
 def read_blocks(source):
@@ -99,7 +103,8 @@ def read_blocks(source):
                     kind = "heading"
                 elif "table_open" in parents:
                     kind = "cell"
-                yield Block(text, (token.map or [0])[0] + 1, kind)
+                names = tuple(c.content for c in token.children or [] if c.type == "code_inline")
+                yield Block(text, (token.map or [0])[0] + 1, kind, names)
 
 
 def inline_text(token):
@@ -128,8 +133,11 @@ def check_file(path, nlp, glossary):
     return check_text(path.read_text(errors="replace"), str(path), nlp, glossary)
 
 
-def check_text(source, path, nlp, glossary, introduced=()):
-    """Flags the references in some Markdown. `introduced` holds words the reader has met before the text."""
+def check_text(source, path, nlp, glossary, memory=None):
+    """Flags the references in some Markdown. `memory` holds what the reader met before the text, in a chat."""
+    memory = memory or Memory([])
+    introduced = memory.remembered
+    told = set()  # names in code style that this text has used
     blocks = list(read_blocks(source))
     docs = nlp.pipe(((b.text, b) for b in blocks), as_tuples=True, batch_size=128)
     last_seen = dict.fromkeys(introduced, 1)  # noun lemma -> index of the sentence that last mentioned the noun
@@ -142,7 +150,16 @@ def check_text(source, path, nlp, glossary, introduced=()):
         for sent in doc.sents:
             index += 1
             if block.kind == "prose":
+                for name in block.names:
+                    if name in told or name not in sent.text:
+                        continue
+                    told.add(name)
+                    if ago := memory.faded_name(name):
+                        flags.append(Flag("distant-reference", path, block.line, name, since(name, ago),
+                                          previous.text if previous else "", sent.text, sent.text.index(name)))
                 for rule, token, phrase, note in check_sentence(sent, previous, last_seen, mentions, index, glossary):
+                    if rule == "no-antecedent" and (word := memory.faded_word(token.head)):
+                        rule, note = "distant-reference", since(*word)
                     if any(start < token.idx < end for start, end in quotes):
                         continue  # a writer cannot reword a quotation
                     flags.append(Flag(rule, path, block.line, phrase, note,
@@ -154,6 +171,49 @@ def check_text(source, path, nlp, glossary, introduced=()):
             if block.kind != "cell":
                 previous = sent
     return flags
+
+
+def since(name, ago):
+    return f"last mention of `{name}` was about {ago} words ago"
+
+
+class Memory:
+    """What a reader still remembers of a conversation, given its messages, oldest first.
+
+    A word fades as the reader reads on, and lasts longer each time another message uses the word again. Each
+    mention leaves a trace that weakens with the square root of the words read since, and the traces add up. So one
+    mention lasts MEMORY_SPAN words, and mentions in n messages last about n squared times as long. Repeats inside
+    one message count once, because a crammed word is soon forgotten.
+    """
+
+    def __init__(self, messages):
+        self.messages = messages
+        sizes = [len(text.split()) for text in messages]
+        self.read_since = [sum(sizes[i + 1:]) + 1 for i in range(len(sizes))]
+        traces = defaultdict(list)
+        for text, ago in zip(messages, self.read_since):
+            for word in words_in(text):
+                traces[word].append(ago)
+        self.remembered = {word for word, agos in traces.items() if lasts(agos)}
+        self.faded = {word: min(agos) for word, agos in traces.items() if not lasts(agos)}
+
+    def faded_word(self, noun):
+        """The noun and the words read since its last mention, when the reader met the noun but has lost it."""
+        for word in (noun.lemma_.lower(), noun.lower_):
+            if word in self.faded:
+                return noun.text, self.faded[word]
+        return None
+
+    def faded_name(self, name):
+        """The words read since the last mention of a name in code style, when the reader has lost the name."""
+        if "/" in name:
+            return None  # a path says where the file is
+        agos = [ago for text, ago in zip(self.messages, self.read_since) if name in text]
+        return min(agos) if agos and not lasts(agos) else None
+
+
+def lasts(agos):
+    return sum(ago ** -0.5 for ago in agos) >= MEMORY_SPAN ** -0.5
 
 
 def phrase_start(token, phrase, sent):
@@ -419,7 +479,7 @@ def reply():
     if not last:
         return
     load_model()
-    flags = worst(check_text(last, "reply", NLP, KNOWN, words_in(earlier)))
+    flags = worst(check_text(last, "reply", NLP, KNOWN, Memory(earlier)), REPLY_LIMIT)
     if not flags:
         return
     lines = "\n".join(f"- {embolden(f)} ({FIXES[f.rule]})" for f in flags)
@@ -430,10 +490,29 @@ def reply():
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}))
 
 
+def draft():
+    """Checks `{"text", "transcript_path"}` from standard input, and prints `{"flags": [...]}`, the worst first."""
+    request = json.load(sys.stdin)
+    path = Path(request.get("transcript_path") or "")
+    seen = [text for _, text in seen_in(path)] if path.is_file() else []
+    load_model()
+    flags = worst(check_text(request["text"], "draft", NLP, KNOWN, Memory(seen)), DRAFT_LIMIT)
+    print(json.dumps({"flags": [
+        {"rule": f.rule, "phrase": f.phrase, "sentence": embolden(f), "note": f.note, "fix": FIXES[f.rule]}
+        for f in flags]}))
+
+
 def split_transcript(path):
-    """The text the person has seen in a Claude Code session: everything before the last reply, and that reply."""
-    seen = []
-    last = None
+    """The messages the person has seen in a Claude Code session before the last reply, and the last reply."""
+    seen = list(seen_in(path))
+    last = max((i for i, (role, _) in enumerate(seen) if role == "assistant"), default=None)
+    if last is None:
+        return [], ""
+    return [text for _, text in seen[:last]], seen[last][1]
+
+
+def seen_in(path):
+    """Yields the role and text of each message the person has seen in a Claude Code session, oldest first."""
     for line in path.read_text(errors="replace").splitlines():
         try:
             entry = json.loads(line)
@@ -445,15 +524,11 @@ def split_transcript(path):
         if entry.get("type") == "assistant" and isinstance(content, list):
             text = "\n\n".join(b["text"] for b in content if b.get("type") == "text")
             if text.strip():
-                last = len(seen)
-                seen.append(text)
+                yield "assistant", text
         elif entry.get("type") == "user" and (entry.get("origin") or {}).get("kind", "human") == "human":
             if isinstance(content, list):  # tool results are lists too, but hold no text blocks
                 content = "\n\n".join(b["text"] for b in content if b.get("type") == "text")
-            seen.append(content or "")
-    if last is None:
-        return "", ""
-    return "\n".join(seen[:last]), seen[last]
+            yield "user", content or ""
 
 
 def words_in(text):
@@ -462,11 +537,11 @@ def words_in(text):
     return words | {w[:-1] for w in words if w.endswith("s")}
 
 
-def worst(flags):
+def worst(flags, limit):
     """The first flag of each rule, then the second of each, up to the limit, so no one rule fills the note."""
     by_rule = {rule: [f for f in flags if f.rule == rule] for rule in REPLY_ORDER}
     rounds = zip_longest(*by_rule.values())
-    return [f for group in rounds for f in group if f][:REPLY_LIMIT]
+    return [f for group in rounds for f in group if f][:limit]
 
 
 def plural(number, noun):
@@ -571,6 +646,7 @@ def main():
     commands.add_parser("tally")
     commands.add_parser("hook")
     commands.add_parser("reply")
+    commands.add_parser("draft")
     args = parser.parse_args()
     if args.command == "check":
         check(args.targets)
@@ -580,6 +656,8 @@ def main():
         hook()
     elif args.command == "reply":
         reply()
+    elif args.command == "draft":
+        draft()
     else:
         tally()
 
