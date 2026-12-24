@@ -1,6 +1,6 @@
 {
   "name": "dispel",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Rewords vague phrases in a reply before the reply is shown.",
   "author": { "name": "Andrew C. Friedman" },
   "homepage": "https://github.com/acfriedman/Dispel",
