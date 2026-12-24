@@ -3,3 +3,5 @@ __pycache__/
 # Marking a sample by hand: the sheet quotes the documents it samples, and the script lists local folders.
 marks.md
 run.sh
+# Claude Code writes these types when the mod loads.
+mod/.claude-plugin/types/

@@ -1,0 +1,6 @@
+{
+  "name": "dispel",
+  "description": "The Dispel mod, which rewords vague phrases in a reply before the reply is shown.",
+  "owner": { "name": "Andrew C. Friedman" },
+  "plugins": [{ "name": "dispel", "source": "./mod" }]
+}

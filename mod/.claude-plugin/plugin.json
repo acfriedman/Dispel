@@ -1,0 +1,22 @@
+{
+  "name": "dispel",
+  "version": "0.1.0",
+  "description": "Rewords vague phrases in a reply before the reply is shown.",
+  "author": { "name": "Andrew C. Friedman" },
+  "homepage": "https://github.com/acfriedman/Dispel",
+  "license": "MIT",
+  "userConfig": {
+    "command": {
+      "type": "string",
+      "title": "Dispel command",
+      "description": "Full path to the dispel command in your clone, such as /path/to/Dispel/.venv/bin/dispel",
+      "required": true
+    },
+    "log": {
+      "type": "string",
+      "title": "Log file",
+      "description": "Full path of a file to record each rewording in. The file will hold excerpts of your chats. Leave empty for no log.",
+      "default": ""
+    }
+  }
+}
