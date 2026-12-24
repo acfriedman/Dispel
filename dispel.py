@@ -33,7 +33,8 @@ GLOSSARY = HERE / "glossary.txt"
 RULES = {
     "bare-demonstrative": "level 1: `this`/`that`/`these`/`those` standing alone, with no noun",
     "ambiguous-pronoun": "level 1: a pronoun with two or more nouns nearby that it could mean, or none before it",
-    "distant-reference": "level 2: `the X`, where X was last mentioned many sentences ago",
+    "distant-reference": "level 2: `the X`, where X was last mentioned several sentences ago",
+    "unseen-name": "level 3: a name from a file or a tool's output that the person in the chat never saw",
     "no-antecedent": "level 3: `the X`, where X was never introduced in the document",
     "missing-context": "level 3: `the earlier X`, `the original X`, with no X in the last few sentences",
     "no-baseline": "level 3: a comparison that never says compared with what",
@@ -43,6 +44,7 @@ FIXES = {
     "bare-demonstrative": "put a noun after the demonstrative, or name the thing",
     "ambiguous-pronoun": "repeat the noun the pronoun stands for",
     "distant-reference": "say again, in a few words, what the thing is",
+    "unseen-name": "say in a few words what the name stands for, unless the reply already does",
     "no-antecedent": "introduce the thing before using `the`, or say which one",
     "missing-context": "say what the earlier thing was; the reader never saw it",
     "no-baseline": "say what the comparison is against",
@@ -51,10 +53,10 @@ FIXES = {
 HOOK_LIMIT = 40  # flags shown to the agent after one edit
 REPLY_LIMIT = 5  # flags shown to the agent about its last reply
 DRAFT_LIMIT = 10  # flags sent back for rewriting before a reply is shown
-REPLY_ORDER = ("missing-context", "distant-reference", "bare-demonstrative", "ambiguous-pronoun", "no-antecedent",
-               "no-baseline")
+REPLY_ORDER = ("unseen-name", "missing-context", "distant-reference", "bare-demonstrative", "ambiguous-pronoun",
+               "no-antecedent", "no-baseline")
 MEMORY_SPAN = 50  # words of chat a reader remembers a word for, after one mention
-DISTANCE = 30  # sentences since the last mention before `the X` counts as distant
+DISTANCE = 4  # sentences since the last mention before `the X` counts as distant
 TOPIC = 4  # mentions after which a noun is one of the document's topics, and never distant
 NEARBY = 3  # sentences within which `the earlier X` counts as explained
 MARKS = ("real", "fine", "noise")
@@ -113,6 +115,11 @@ def inline_text(token):
     return " " if token.type in ("softbreak", "hardbreak") else ""
 
 
+# A name in code style: one word, and not a path, a flag, a number, a commit hash or a value such as `true`.
+NAME = re.compile(r"(?!(?:true|false|null|none|nil)$)(?!(?=[a-f]*\d)[\da-f]{7,40}$)[A-Za-z_][\w.-]*(?:\(\))?", re.I)
+# A name that code style is not needed to spot: `RowReconciler`, `rowCount` or `row_count`.
+IDENTIFIER = re.compile(r"(?<![\w./-])(?:[A-Za-z]*[a-z][A-Z]\w*|[A-Za-z]+_\w+)(?![\w/])")
+
 # --- Rules ------------------------------------------------------------------------------------------
 
 PRONOUNS = {"it": "Sing", "its": "Sing", "itself": "Sing",
@@ -153,7 +160,7 @@ def check_text(source, path, nlp, glossary, memory=None):
                 found = check_sentence(sent, previous, {} if memory else last_seen, mentions, index, glossary)
                 found = [(rule, phrase, note, token.idx, token.head) for rule, token, phrase, note in found]
                 if memory:
-                    found = list(recall(found, block, sent, memory, words_before))
+                    found = list(recall(found, block, sent, memory, words_before, glossary))
             for rule, phrase, note, start, _ in found:
                 if any(opening < start < closing for opening, closing in quotes):
                     continue  # a writer cannot reword a quotation
@@ -172,8 +179,8 @@ def check_text(source, path, nlp, glossary, memory=None):
     return flags
 
 
-def recall(found, block, sent, memory, words_before):
-    """Drops the nouns the reader remembers, and marks the ones the reader has lost as distant."""
+def recall(found, block, sent, memory, words_before, glossary):
+    """Drops the nouns the reader remembers, and marks the nouns and names the reader has lost or never saw."""
     def words_at(start):
         return words_before + len(block.text[:start].split())
 
@@ -191,6 +198,13 @@ def recall(found, block, sent, memory, words_before):
             ago, is_remembered = memory.recall((name,), words_at(start))
             if ago and not is_remembered:
                 yield "distant-reference", name, since(name, ago), start, None
+    plain = sent.text
+    for name in block.names:
+        plain = plain.replace(name, " ")  # so `Loader.rowCount` is one name, and not also `rowCount`
+    for name in dict.fromkeys([*block.names, *IDENTIFIER.findall(plain)]):
+        if name in sent.text and name.lower() not in glossary and memory.is_unseen(name):
+            start = sent.start_char + sent.text.index(name)
+            yield "unseen-name", name, f"`{name}` is in a file or a tool's output, and never came up in the chat", start, None
 
 
 def since(name, ago):
@@ -206,7 +220,9 @@ class Memory:
     one message count once, because a crammed word is soon forgotten.
     """
 
-    def __init__(self, messages):
+    def __init__(self, messages, behind=""):
+        self.chat = "\n".join(messages)  # everything the reader has read
+        self.behind = behind  # files and tool output, which only the agent has read
         self.traces = defaultdict(list)  # word or name -> words read between each message's mention and now
         self.said = {}  # word or name -> where the text being checked last used the word
         left = sum(len(text.split()) for text in messages)
@@ -217,11 +233,19 @@ class Memory:
 
     def read(self, text, names, start):
         """Remembers a sentence of the text being checked, which begins `start` words into that text."""
+        self.chat += "\n" + text
         for term, at in places(text).items():
             self.said[term] = start + at
         for name in names:
             if name in text:
                 self.said[name] = start + len(text[:text.rindex(name)].split())
+
+    def is_unseen(self, name):
+        """Whether the agent met a name in a file or a tool's output, and the reader never met the name at all."""
+        if not NAME.fullmatch(name):
+            return False
+        whole = rf"(?<!\w){re.escape(name)}(?!\w)"
+        return bool(re.search(whole, self.behind)) and not re.search(whole, self.chat, re.I)
 
     def recall(self, terms, at):
         """The words read since the last mention of any of the terms, or None, and whether the reader remembers."""
@@ -502,7 +526,7 @@ def reply():
     if not last:
         return
     load_model()
-    flags = worst(check_text(last, "reply", NLP, KNOWN, Memory(earlier)), REPLY_LIMIT)
+    flags = worst(check_text(last, "reply", NLP, KNOWN, Memory(earlier, behind_the_chat(path))), REPLY_LIMIT)
     if not flags:
         return
     lines = "\n".join(f"- {embolden(f)} ({FIXES[f.rule]})" for f in flags)
@@ -517,9 +541,11 @@ def draft():
     """Checks `{"text", "transcript_path"}` from standard input, and prints `{"flags": [...]}`, the worst first."""
     request = json.load(sys.stdin)
     path = Path(request.get("transcript_path") or "")
-    seen = [text for _, text in seen_in(path)] if path.is_file() else []
+    is_session = path.is_file()
+    seen = [text for _, text in seen_in(path)] if is_session else []
+    behind = behind_the_chat(path) if is_session else ""
     load_model()
-    flags = worst(check_text(request["text"], "draft", NLP, KNOWN, Memory(seen)), DRAFT_LIMIT)
+    flags = worst(check_text(request["text"], "draft", NLP, KNOWN, Memory(seen, behind)), DRAFT_LIMIT)
     print(json.dumps({"flags": [
         {"rule": f.rule, "phrase": f.phrase, "sentence": embolden(f), "note": f.note, "fix": FIXES[f.rule]}
         for f in flags]}))
@@ -536,12 +562,8 @@ def split_transcript(path):
 
 def seen_in(path):
     """Yields the role and text of each message the person has seen in a Claude Code session, oldest first."""
-    for line in path.read_text(errors="replace").splitlines():
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            continue  # the last line may be half written
-        if not isinstance(entry, dict) or entry.get("isSidechain") or entry.get("isMeta") or entry.get("isCompactSummary"):
+    for entry in entries_in(path):
+        if entry.get("isMeta") or entry.get("isCompactSummary"):
             continue
         content = (entry.get("message") or {}).get("content")
         if entry.get("type") == "assistant" and isinstance(content, list):
@@ -552,6 +574,44 @@ def seen_in(path):
             if isinstance(content, list):  # tool results are lists too, but hold no text blocks
                 content = "\n\n".join(b["text"] for b in content if b.get("type") == "text")
             yield "user", content or ""
+
+
+def behind_the_chat(path):
+    """What the agent's tools were given and gave back in a session, as one text. The person may have seen none."""
+    pieces = []
+    for entry in entries_in(path):
+        content = (entry.get("message") or {}).get("content")
+        if entry.get("type") not in ("assistant", "user") or not isinstance(content, list):
+            continue
+        for block in content:
+            if block.get("type") == "tool_use":
+                pieces += strings_in(block.get("input"))
+            elif block.get("type") == "tool_result":
+                pieces += strings_in(block.get("content"))
+    return "\n".join(pieces)
+
+
+def strings_in(value):
+    """Every string inside some JSON, but not the bytes of an image."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings_in(item)
+    elif isinstance(value, dict) and value.get("type") != "image":
+        for item in value.values():
+            yield from strings_in(item)
+
+
+def entries_in(path):
+    """Yields each entry of a Claude Code session, except what a subagent did."""
+    for line in path.read_text(errors="replace").splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue  # the last line may be half written
+        if isinstance(entry, dict) and not entry.get("isSidechain"):
+            yield entry
 
 
 def words_in(text):

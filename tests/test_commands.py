@@ -111,11 +111,14 @@ def test_the_glossary_file_loads():
     assert not any(word.startswith("#") for word in dispel.KNOWN)
 
 
-def test_the_readme_examples_trigger_their_rules(flags):
+def test_the_readme_examples_trigger_their_rules(flags, nlp):
     readme = (dispel.HERE / "README.md").read_text()
     rows = re.findall(r'^\| `([a-z-]+)` \|.*\| "(.+)" \|$', readme, re.M)
     assert [rule for rule, _ in rows] == list(dispel.RULES)
     for rule, example in rows:
         if rule == "distant-reference":
             example = "Dispel runs an export.\n\n" + "Birds sing.\n\n" * dispel.DISTANCE + example
-        assert rule in {f.rule for f in flags(example)}, example
+        found = flags(example)
+        if rule == "unseen-name":  # only a chat has things the reader never saw
+            found = dispel.check_text(example, "reply", nlp, set(), dispel.Memory([], behind=example))
+        assert rule in {f.rule for f in found}, example

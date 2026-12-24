@@ -113,5 +113,58 @@ def test_other_names_in_code_style_are_left_alone(after, messages, reply):
 
 
 def test_a_markdown_file_has_no_memory_to_fade(flags):
-    far = "Birds sing. " * 10 + "\n\n"
-    assert flags(f"Dispel has a queue and runs `LoaderKit`.\n\n{far}{far}The queue runs `LoaderKit`.") == []
+    far = "Birds sing" + " and sing" * SPAN + ".\n\n"  # many words, but few sentences
+    assert flags(f"Dispel has a queue and runs `LoaderKit`.\n\n{far}The queue runs `LoaderKit`.") == []
+
+
+# --- Names only the agent saw
+
+
+@pytest.fixture
+def unseen(nlp):
+    """Checks a reply from an agent that has read some files, and returns the names the person never saw."""
+
+    def run(reply, behind="", messages=(), glossary=()):
+        flags = dispel.check_text(reply, "reply", nlp, set(glossary), dispel.Memory(list(messages), behind))
+        return [f.phrase for f in flags if f.rule == "unseen-name"]
+
+    return run
+
+
+@pytest.mark.parametrize("name, reply", [
+    ("LoaderKit", "Dispel runs `LoaderKit`."),
+    ("LoaderKit", "Dispel runs LoaderKit."),
+    ("row_count", "Dispel reads row_count."),
+    ("jsonData()", "Dispel calls `jsonData()`."),
+    ("shared.tsx", "The blur is in `shared.tsx`."),
+    ("Loader.rowCount", "Dispel reads `Loader.rowCount`."),
+])
+def test_a_name_only_the_agent_saw_is_flagged(unseen, name, reply):
+    assert unseen(reply, behind=f"x = {name}") == [name]
+
+
+def test_only_the_first_use_in_a_reply_is_flagged(unseen):
+    assert unseen("Dispel runs `LoaderKit`. Now LoaderKit is quick.\n\n`LoaderKit` ends.", "LoaderKit") == ["LoaderKit"]
+
+
+@pytest.mark.parametrize("message", ["Use `LoaderKit`.", "Use LoaderKit.", "use loaderkit?"])
+def test_a_name_the_person_has_met_is_not_unseen(unseen, message):
+    assert unseen("Dispel runs `LoaderKit`.", "LoaderKit", [message, filler(SPAN * 2)]) == []
+
+
+@pytest.mark.parametrize("behind", ["", "LoaderKitTests"])
+def test_a_name_from_nowhere_is_not_unseen(unseen, behind):
+    assert unseen("Dispel runs `LoaderKit`.", behind) == []
+
+
+@pytest.mark.parametrize("text", ["true", "3.12", "--fix", "git status", "~/a/kit.json", "a086c64", "1086c64"])
+def test_code_that_is_not_a_name_is_left_alone(unseen, text):
+    assert unseen(f"Dispel shows `{text}`.", text) == []
+
+
+def test_a_word_with_a_hash_length_is_still_a_name(unseen):
+    assert unseen("Dispel runs `defaced`.", "defaced") == ["defaced"]
+
+
+def test_a_name_in_the_glossary_is_known(unseen):
+    assert unseen("Dispel is on GitHub.", "GitHub", glossary=["github"]) == []

@@ -93,6 +93,26 @@ def test_words_only_the_agent_saw_do_not_count_as_introduced(reply, entry):
     assert "**The queue** is short." in reply(person("Hi"), entry, agent("The queue is short."))
 
 
+@pytest.mark.parametrize("block", [
+    {"type": "tool_result", "content": "class LoaderKit"},
+    {"type": "tool_result", "content": [{"type": "text", "text": "class LoaderKit"}]},
+    {"type": "tool_use", "name": "Write", "input": {"content": "class LoaderKit"}},
+])
+def test_a_name_from_a_tool_is_reported_as_unseen(reply, block):
+    role = "assistant" if block["type"] == "tool_use" else "user"
+    tool = {"type": role, "message": {"content": [block]}}
+    last = agent("Dispel runs `LoaderKit`.")
+    assert f"runs **LoaderKit**. ({dispel.FIXES['unseen-name']})" in reply(person("Hi"), tool, last)
+    assert reply(person("Is LoaderKit slow?"), tool, last) is None
+    assert reply(person("Hi"), {**tool, "isSidechain": True}, last) is None
+
+
+def test_the_bytes_of_an_image_are_not_names(reply):
+    image = {"type": "image", "source": {"type": "base64", "data": "LoaderKit"}}
+    tool = person([{"type": "tool_result", "content": [image]}])
+    assert reply(person("Hi"), tool, agent("Dispel runs `LoaderKit`.")) is None
+
+
 def test_a_subagent_or_tool_call_after_the_reply_is_not_the_reply(reply):
     note = reply(person("Hi"), agent(VAGUE), TOOL_CALL, TOOL_RESULT, agent("These are slow.", isSidechain=True))
     assert "**This**" in note and "These" not in note

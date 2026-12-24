@@ -45,6 +45,11 @@ def test_everything_the_person_has_seen_counts_as_introduced(draft, tmp_path):
     assert draft(text, transcript_path=path) == []
 
 
+def test_a_name_only_the_agent_saw_is_flagged(draft, tmp_path):
+    path = session(tmp_path, ("user", "Hi"), ("user", [{"type": "tool_result", "content": "class LoaderKit"}]))
+    assert [f["rule"] for f in draft("Dispel runs `LoaderKit`.", transcript_path=path)] == ["unseen-name"]
+
+
 def test_a_missing_transcript_still_checks_the_draft(draft):
     assert len(draft(VAGUE, transcript_path="/missing.jsonl")) == 1
 

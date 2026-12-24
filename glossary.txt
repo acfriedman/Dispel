@@ -14,9 +14,13 @@ document
 editor
 file
 folder
+github
+ios
 linter
 machine
+macos
 network
+openai
 repo
 repository
 screen

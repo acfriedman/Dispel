@@ -10,7 +10,8 @@ AI agents open that gap easily. An agent writes with a whole session in memory, 
 | --- | --- | --- |
 | `bare-demonstrative` | "this", "that", "these" or "those" with no noun | "This makes startup slow." |
 | `ambiguous-pronoun` | a pronoun with two or more nouns nearby that the pronoun could mean, or an opening pronoun with no noun before the pronoun | "The loader reads the cache, then clears it." |
-| `distant-reference` | "the X", where X was last mentioned more than 30 sentences ago | "Rerun the export." |
+| `distant-reference` | "the X", where X was last mentioned more than 4 sentences ago | "Rerun the export." |
+| `unseen-name` | in a chat, a name from a file or a tool's output that the reader never saw | "`RowReconciler` drops stale rows." |
 | `no-antecedent` | "the X", where the document never introduced X | "The fallback path handles errors." |
 | `missing-context` | "the original X" or "the old X", with no X in the last few sentences | "The original approach was dropped." |
 | `no-baseline` | a comparison that never says compared with what | "Startup is faster." |
@@ -76,6 +77,8 @@ When you send a message, Dispel checks the agent's last reply and gives the agen
 
 A word counts as introduced when you or the agent used the word earlier in the same conversation. A word that appears only in a file or in a tool's output does not count, because you may never have seen the file or the output.
 
+The `unseen-name` rule goes further, and flags the first use of a name that the agent met in a file or a tool's output and that never came up in the conversation. A name here means a word in code style, such as `shared.tsx`, or a word written like `RowReconciler` or `row_count`. Dispel cannot tell whether the reply already explains the name, so the agent leaves the flag alone when the reply does. An ordinary word that only the agent saw, as in "a reconciler", is still missed.
+
 Words also fade. One mention lasts about 50 words of chat, and a word lasts longer each time another message uses the word: a word from three messages lasts about 450 words. A word can even fade inside one long reply. Once a word has faded, Dispel asks the agent to say again what the thing is. The same goes for names in code style, such as `MessageDisplay`. To change the 50, edit `MEMORY_SPAN` in `dispel.py`.
 
 ## Fixing replies before you see them
@@ -102,7 +105,7 @@ To see what the mod changes, add `--config log=/path/to/dispel-log.jsonl` to the
 
 ## Pruning
 
-Add a noun to `glossary.txt` when your readers need no introduction to the noun, as with "the compiler". The glossary applies to `no-antecedent`, `distant-reference` and `missing-context`. For the other rules, change the rule in `dispel.py`, then run Dispel's tests:
+Add a noun to `glossary.txt` when your readers need no introduction to the noun, as with "the compiler". The glossary applies to `no-antecedent`, `distant-reference`, `missing-context` and `unseen-name`. For the other rules, change the rule in `dispel.py`, then run Dispel's tests:
 
 ```bash
 uv run pytest -n auto
